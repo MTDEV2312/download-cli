@@ -34,9 +34,10 @@ def _apply_ytdlp_patches() -> None:
     Aplica parches defensivos de compatibilidad sobre yt-dlp:
     - En sitios como ok.ru (Odnoklassniki), ciertos campos anidados (ej. flashvars['metadata'])
       pueden venir ya deserializados como dict/list en lugar de str, disparando TypeError en json.loads().
-    - En Kick (kick.com), yt-dlp KickVODIE invoca 'api/v1/video/{id}' que fue deprecado por Kick (retorna 404).
-      Se parchea KickVODIE para extraer directamente el stream HLS master ('recording_url')
-      y metadatos desde el HTML server-side renderizado de Next.js.
+    - En Kick (kick.com), KickVODIE._real_extract nativo soporta VODs públicos y exclusivos para
+      suscriptores (sub_only) vía web.kick.com/api/v1/stream/{id}/playback con session_token.
+      Se intenta primero el extractor nativo y solo si falla se usa el HTML server-side de Next.js
+      ('recording_url') como fallback.
     """
     from yt_dlp.extractor.common import InfoExtractor
 
@@ -75,96 +76,99 @@ def _apply_ytdlp_patches() -> None:
             orig_kick_vod_extract = KickVODIE._real_extract
 
             def _defensive_kick_vod_extract(self, url: str) -> Dict[str, Any]:
-                video_id = self._match_id(url)
-
-                # Descargar la página renderizada por el servidor Next.js de Kick
-                webpage = self._download_webpage(url, video_id, note='Downloading Kick VOD webpage', fatal=False)
-                if not webpage:
+                try:
                     return orig_kick_vod_extract(self, url)
+                except Exception as orig_err:
+                    video_id = self._match_id(url)
 
-                # Extraer la URL del stream maestro HLS (AWS IVS)
-                rec_match = re.search(r'recording_url["\\]*:\s*["\\]*(https?://[^\s"\'\\]+\.m3u8[^\s"\'\\]*)', webpage)
-                stream_url = rec_match.group(1).replace(r'\/', '/') if rec_match else None
+                    # Fallback: descargar la página renderizada por el servidor Next.js de Kick
+                    webpage = self._download_webpage(url, video_id, note='Downloading Kick VOD webpage', fatal=False)
+                    if not webpage:
+                        raise orig_err
 
-                is_sub_only = bool(re.search(r'status["\\]*:\s*["\\]*sub_only["\\]*', webpage))
-                if not stream_url:
-                    if is_sub_only:
-                        raise ExtractorError(
-                            f'El VOD {video_id} en Kick es exclusivo para suscriptores (sub_only). '
-                            'Se requiere una sesión con suscripción activa al canal en cookies/cookies_kick.txt.',
-                            expected=True
-                        )
-                    return orig_kick_vod_extract(self, url)
+                    # Extraer la URL del stream maestro HLS (AWS IVS)
+                    rec_match = re.search(r'recording_url["\\]*:\s*["\\]*(https?://[^\s"\'\\]+\.m3u8[^\s"\'\\]*)', webpage)
+                    stream_url = rec_match.group(1).replace(r'\/', '/') if rec_match else None
 
-                formats = self._extract_m3u8_formats(stream_url, video_id, 'mp4')
+                    is_sub_only = bool(re.search(r'status["\\]*:\s*["\\]*sub_only["\\]*', webpage))
+                    if not stream_url:
+                        if is_sub_only:
+                            raise ExtractorError(
+                                f'El VOD {video_id} en Kick es exclusivo para suscriptores (sub_only). '
+                                'Se requiere una sesión con suscripción activa al canal en cookies/cookies_kick.txt.',
+                                expected=True
+                            ) from orig_err
+                        raise orig_err
 
-                # Título
-                title = None
-                og_title_m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', webpage)
-                if og_title_m:
-                    title = og_title_m.group(1)
-                else:
-                    title_tag_m = re.search(r'<title>([^<]+)</title>', webpage)
-                    if title_tag_m:
-                        title = title_tag_m.group(1)
-                if title:
-                    title = re.sub(r'\s*-\s*[\w-]+\s+VOD\s+on\s+KICK\s*$', '', title, flags=re.IGNORECASE).strip()
-                if not title:
-                    title = f'Kick VOD {video_id}'
+                    formats = self._extract_m3u8_formats(stream_url, video_id, 'mp4')
 
-                # Descripción
-                desc = None
-                og_desc_m = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', webpage)
-                if og_desc_m:
-                    desc = og_desc_m.group(1)
+                    # Título
+                    title = None
+                    og_title_m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', webpage)
+                    if og_title_m:
+                        title = og_title_m.group(1)
+                    else:
+                        title_tag_m = re.search(r'<title>([^<]+)</title>', webpage)
+                        if title_tag_m:
+                            title = title_tag_m.group(1)
+                    if title:
+                        title = re.sub(r'\s*-\s*[\w-]+\s+VOD\s+on\s+KICK\s*$', '', title, flags=re.IGNORECASE).strip()
+                    if not title:
+                        title = f'Kick VOD {video_id}'
 
-                # Miniatura
-                thumbnail = None
-                og_img_m = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', webpage)
-                if og_img_m:
-                    thumbnail = og_img_m.group(1)
+                    # Descripción
+                    desc = None
+                    og_desc_m = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', webpage)
+                    if og_desc_m:
+                        desc = og_desc_m.group(1)
 
-                # Creador / Canal
-                uploader = None
-                uploader_m = re.search(r'channel["\\]*:\s*\{[^}]*username["\\]*:\s*["\\]*([^"\\\\]+)', webpage)
-                if uploader_m:
-                    uploader = uploader_m.group(1)
-                else:
-                    url_m = re.search(r'kick\.com/([\w-]+)/videos/', url)
-                    if url_m:
-                        uploader = url_m.group(1)
+                    # Miniatura
+                    thumbnail = None
+                    og_img_m = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', webpage)
+                    if og_img_m:
+                        thumbnail = og_img_m.group(1)
 
-                channel_id = None
-                chan_id_m = re.search(r'channel["\\]*:\s*\{[^}]*id["\\]*:\s*([0-9]+)', webpage)
-                if chan_id_m:
-                    channel_id = chan_id_m.group(1)
+                    # Creador / Canal
+                    uploader = None
+                    uploader_m = re.search(r'channel["\\]*:\s*\{[^}]*username["\\]*:\s*["\\]*([^"\\\\]+)', webpage)
+                    if uploader_m:
+                        uploader = uploader_m.group(1)
+                    else:
+                        url_m = re.search(r'kick\.com/([\w-]+)/videos/', url)
+                        if url_m:
+                            uploader = url_m.group(1)
 
-                # Duración
-                duration = None
-                dur_m = re.search(r'["\\]*duration["\\]*:\s*([0-9]+)\s*,\s*["\\]*end_time', webpage)
-                if dur_m:
-                    val = int(dur_m.group(1))
-                    duration = val if val < 100000 else val / 1000.0
+                    channel_id = None
+                    chan_id_m = re.search(r'channel["\\]*:\s*\{[^}]*id["\\]*:\s*([0-9]+)', webpage)
+                    if chan_id_m:
+                        channel_id = chan_id_m.group(1)
 
-                # Timestamp de emisión
-                timestamp = None
-                start_time_m = re.search(r'start_time["\\]*:\s*["\\]*([^"\\\\]+)', webpage)
-                if start_time_m:
-                    timestamp = unified_timestamp(start_time_m.group(1))
+                    # Duración
+                    duration = None
+                    dur_m = re.search(r'["\\]*duration["\\]*:\s*([0-9]+)\s*,\s*["\\]*end_time', webpage)
+                    if dur_m:
+                        val = int(dur_m.group(1))
+                        duration = val if val < 100000 else val / 1000.0
 
-                return {
-                    'id': video_id,
-                    'title': title,
-                    'description': desc,
-                    'uploader': uploader,
-                    'channel': uploader,
-                    'uploader_id': channel_id,
-                    'channel_id': channel_id,
-                    'thumbnail': thumbnail,
-                    'duration': duration,
-                    'timestamp': timestamp,
-                    'formats': formats,
-                }
+                    # Timestamp de emisión
+                    timestamp = None
+                    start_time_m = re.search(r'start_time["\\]*:\s*["\\]*([^"\\\\]+)', webpage)
+                    if start_time_m:
+                        timestamp = unified_timestamp(start_time_m.group(1))
+
+                    return {
+                        'id': video_id,
+                        'title': title,
+                        'description': desc,
+                        'uploader': uploader,
+                        'channel': uploader,
+                        'uploader_id': channel_id,
+                        'channel_id': channel_id,
+                        'thumbnail': thumbnail,
+                        'duration': duration,
+                        'timestamp': timestamp,
+                        'formats': formats,
+                    }
 
             _defensive_kick_vod_extract._is_defensive_patched = True  # type: ignore[attr-defined]
             KickVODIE._real_extract = _defensive_kick_vod_extract  # type: ignore[method-assign]

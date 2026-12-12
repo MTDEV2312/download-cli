@@ -388,7 +388,37 @@ class TestUIConsoleRecommendations(unittest.TestCase):
 
 
 class TestKickVODExtraction(unittest.TestCase):
-    """Verifica el parche defensivo de KickVODIE para streams Next.js HLS (AWS IVS)."""
+    """Verifica que KickVODIE intente primero la extracción nativa y use HTML Next.js solo como fallback."""
+
+    def test_kick_vod_uses_native_extractor_first_for_sub_only(self):
+        from yt_dlp.extractor.kick import KickVODIE
+
+        vod_ie = KickVODIE()
+        video_id = '01a175bc-8eb0-72a9-b3d3-daab1ad078f3'
+        playback_payload = {
+            'video_session': {'creator_id': '999'},
+            'playback_url': {'vod': 'https://stream.kick.com/sub-only/master.m3u8'},
+        }
+        videos_payload = {
+            'data': [{
+                'id': video_id,
+                'status': 'sub_only',
+                'title': 'Stream exclusivo subs',
+                'duration': 3600,
+                'channel': {'username': 'streamer', 'slug': 'streamer'},
+            }]
+        }
+
+        with patch.object(vod_ie, '_call_api', side_effect=[playback_payload, videos_payload]) as mock_api:
+            with patch.object(vod_ie, '_extract_m3u8_formats', return_value=[{'format_id': '1080p', 'url': 'mock.m3u8'}]):
+                with patch.object(vod_ie, '_download_webpage') as mock_webpage:
+                    info = vod_ie._real_extract(f'https://kick.com/streamer/videos/{video_id}')
+                    self.assertEqual(info['id'], video_id)
+                    self.assertEqual(info['availability'], 'subscriber_only')
+                    self.assertEqual(info['title'], 'Stream exclusivo subs')
+                    self.assertEqual(len(info['formats']), 1)
+                    self.assertEqual(mock_api.call_count, 2)
+                    mock_webpage.assert_not_called()
 
     def test_kick_vod_patch_extracts_recording_url(self):
         from yt_dlp.extractor.kick import KickVODIE
@@ -407,14 +437,15 @@ class TestKickVODExtraction(unittest.TestCase):
             '</body></html>'
         )
 
-        with patch.object(vod_ie, '_download_webpage', return_value=sample_html):
-            with patch.object(vod_ie, '_extract_m3u8_formats', return_value=[{'format_id': '1080p', 'url': 'mock.m3u8'}]):
-                info = vod_ie._real_extract('https://kick.com/streamer/videos/01a175bc-8eb0-72a9-b3d3-daab1ad078f3')
-                self.assertEqual(info['id'], '01a175bc-8eb0-72a9-b3d3-daab1ad078f3')
-                self.assertEqual(info['title'], 'TORNEO DE STREAMERS')
-                self.assertEqual(info['uploader'], 'streamer')
-                self.assertEqual(info['duration'], 3600)
-                self.assertEqual(len(info['formats']), 1)
+        with patch.object(vod_ie, '_call_api', side_effect=ExtractorError('HTTP Error 404')):
+            with patch.object(vod_ie, '_download_webpage', return_value=sample_html):
+                with patch.object(vod_ie, '_extract_m3u8_formats', return_value=[{'format_id': '1080p', 'url': 'mock.m3u8'}]):
+                    info = vod_ie._real_extract('https://kick.com/streamer/videos/01a175bc-8eb0-72a9-b3d3-daab1ad078f3')
+                    self.assertEqual(info['id'], '01a175bc-8eb0-72a9-b3d3-daab1ad078f3')
+                    self.assertEqual(info['title'], 'TORNEO DE STREAMERS')
+                    self.assertEqual(info['uploader'], 'streamer')
+                    self.assertEqual(info['duration'], 3600)
+                    self.assertEqual(len(info['formats']), 1)
 
     def test_kick_vod_patch_raises_sub_only_when_no_recording_url(self):
         from yt_dlp.extractor.kick import KickVODIE
@@ -428,11 +459,12 @@ class TestKickVODExtraction(unittest.TestCase):
             '</body></html>'
         )
 
-        with patch.object(vod_ie, '_download_webpage', return_value=sample_html):
-            with self.assertRaises(ExtractorError) as ctx:
-                vod_ie._real_extract('https://kick.com/streamer/videos/01a175bc-8eb0-72a9-b3d3-daab1ad078f3')
-            self.assertIn("sub_only", str(ctx.exception))
-            self.assertIn("cookies/cookies_kick.txt", str(ctx.exception))
+        with patch.object(vod_ie, '_call_api', side_effect=ExtractorError('HTTP Error 404')):
+            with patch.object(vod_ie, '_download_webpage', return_value=sample_html):
+                with self.assertRaises(ExtractorError) as ctx:
+                    vod_ie._real_extract('https://kick.com/streamer/videos/01a175bc-8eb0-72a9-b3d3-daab1ad078f3')
+                self.assertIn("sub_only", str(ctx.exception))
+                self.assertIn("cookies/cookies_kick.txt", str(ctx.exception))
 
 
 class TestCookielessFirstStrategy(unittest.TestCase):
