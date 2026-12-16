@@ -467,6 +467,91 @@ class TestKickVODExtraction(unittest.TestCase):
                 self.assertIn("cookies/cookies_kick.txt", str(ctx.exception))
 
 
+class TestJavtifulExtraction(unittest.TestCase):
+    """Verifica el registro y la extracción nativa de JavtifulIE."""
+
+    def test_javtiful_extractor_registered_before_generic(self):
+        from yt_dlp.extractor import GenericIE, gen_extractor_classes
+        from core.extractor import JavtifulIE, _apply_ytdlp_patches
+
+        _apply_ytdlp_patches()
+        classes = gen_extractor_classes()
+        self.assertIn(JavtifulIE, classes)
+        self.assertLess(classes.index(JavtifulIE), classes.index(GenericIE))
+        self.assertTrue(JavtifulIE.suitable('https://javtiful.com/video/105137/huntb-317-reducing-mosaic'))
+        self.assertTrue(JavtifulIE.suitable('https://javtiful.com/embed/105137'))
+        self.assertFalse(JavtifulIE.suitable('https://example.com/video/123'))
+
+    def test_javtiful_extracts_mp4_and_metadata(self):
+        from core.extractor import JavtifulIE
+
+        ie = JavtifulIE()
+        sample_html = (
+            '<html><head><title>HUNTB-317 | Javtiful</title>'
+            '<script type="application/ld+json">'
+            '{"@type":"VideoObject","name":"HUNTB-317 Fallback","description":"Watch at Javtiful · Channel: Hunter · Runtime: 3:59:34",'
+            '"thumbnailUrl":["https://javtiful.com/thumb.jpg"],"uploadDate":"2026-03-23T04:59:18+07:00",'
+            '"duration":"PT3H59M34S","interactionStatistic":{"@type":"InteractionCounter","userInteractionCount":114781}}'
+            '</script></head><body>'
+            '<script id="watch-config" type="application/json">'
+            '{"videoId":105137,"playback":{"ticket":"ticket-123"},"videoTitle":"HUNTB-317 Title","videoPoster":"/poster.jpg"}'
+            '</script></body></html>'
+        )
+        playback_json = {
+            'success': True,
+            'sources': [
+                {'src': '/playback/token=abc', 'type': 'video/mp4', 'size': 720, 'label': '720p'}
+            ],
+        }
+
+        with patch.object(ie, '_download_webpage', return_value=sample_html):
+            with patch.object(ie, '_download_json', return_value=playback_json):
+                info = ie._real_extract('https://javtiful.com/video/105137/huntb-317-reducing-mosaic')
+
+        self.assertEqual(info['id'], '105137')
+        self.assertEqual(info['title'], 'HUNTB-317 Title')
+        self.assertEqual(info['duration'], 14374)
+        self.assertEqual(info['view_count'], 114781)
+        self.assertEqual(info['uploader'], 'Hunter')
+        self.assertEqual(info['formats'][0]['url'], 'https://javtiful.com/playback/token=abc')
+        self.assertEqual(info['formats'][0]['height'], 720)
+        self.assertEqual(info['formats'][0]['vcodec'], 'h264')
+        self.assertEqual(info['formats'][0]['acodec'], 'mp4a')
+        self.assertEqual(info['formats'][0]['impersonate'], 'chrome')
+        self.assertEqual(info['formats'][0]['http_headers']['Origin'], 'https://javtiful.com')
+
+    def test_javtiful_retries_on_renew_ticket(self):
+        from core.extractor import JavtifulIE
+
+        ie = JavtifulIE()
+        sample_html = (
+            '<html><body><script id="watch-config" type="application/json">'
+            '{"videoId":105137,"playback":{"ticket":"stale-ticket"},"videoTitle":"HUNTB-317"}'
+            '</script></body></html>'
+        )
+        responses = [
+            {'success': False, 'renewTicket': 'fresh-ticket'},
+            {'success': True, 'sources': [{'src': '/playback/token=xyz', 'type': 'video/mp4', 'size': 720, 'label': '720p'}]},
+        ]
+
+        with patch.object(ie, '_download_webpage', return_value=sample_html):
+            with patch.object(ie, '_download_json', side_effect=responses) as mock_json:
+                info = ie._real_extract('https://javtiful.com/video/105137/huntb-317-reducing-mosaic')
+
+        self.assertEqual(mock_json.call_count, 2)
+        self.assertEqual(mock_json.call_args_list[1].kwargs['data'], b'ticket=fresh-ticket')
+        self.assertEqual(info['formats'][0]['url'], 'https://javtiful.com/playback/token=xyz')
+
+    def test_javtiful_raises_on_missing_watch_config(self):
+        from yt_dlp.utils import ExtractorError
+        from core.extractor import JavtifulIE
+
+        ie = JavtifulIE()
+        with patch.object(ie, '_download_webpage', return_value='<html><body>No player</body></html>'):
+            with self.assertRaises(ExtractorError):
+                ie._real_extract('https://javtiful.com/video/105137/huntb-317-reducing-mosaic')
+
+
 class TestCookielessFirstStrategy(unittest.TestCase):
     """Verifica que todas las descargas intenten primero sin cookies y usen cookies solo como fallback."""
 

@@ -3,9 +3,20 @@ Módulo de extracción de metadatos, visualización de streams y selector intera
 Soporta YouTube, TikTok, Instagram, Twitter/X, Twitch, SoundCloud, Bandcamp, Vimeo, Kick, streams HLS/DASH y web genérica.
 """
 
+import json
 import re
 from typing import Optional, Dict, Any, List, Tuple
+from urllib.parse import urljoin
 import yt_dlp
+from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.utils import (
+    ExtractorError,
+    determine_ext,
+    int_or_none,
+    parse_duration,
+    unified_timestamp,
+    urlencode_postdata,
+)
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -29,6 +40,219 @@ from utils.platform_detector import (
 )
 
 
+class JavtifulIE(InfoExtractor):
+    """Extractor nativo de yt-dlp para videos y embeds de javtiful.com."""
+
+    IE_NAME = 'javtiful'
+    IE_DESC = 'Javtiful'
+    _VALID_URL = r'https?://(?:www\.)?javtiful\.com/(?:[a-z]{2}/)?(?:video|embed)/(?P<id>\d+)(?:/[^/?#]*)?(?:[?#].*)?$'
+    _ORIGIN = 'https://javtiful.com'
+
+    def _real_extract(self, url: str) -> Dict[str, Any]:
+        video_id = self._match_id(url)
+        webpage = self._download_webpage(
+            url,
+            video_id,
+            note='Downloading Javtiful webpage',
+            impersonate='chrome',
+        )
+
+        config_match = re.search(
+            r'<script[^>]*id=["\']watch-config["\'][^>]*>(.*?)</script>',
+            webpage,
+            re.S,
+        )
+        if not config_match:
+            raise ExtractorError(
+                'No se pudo encontrar la configuración watch-config de Javtiful.',
+                expected=True,
+            )
+
+        try:
+            cfg = json.loads(config_match.group(1))
+        except Exception as exc:
+            raise ExtractorError(
+                'No se pudo encontrar la configuración watch-config de Javtiful.',
+                expected=True,
+            ) from exc
+
+        if not isinstance(cfg, dict):
+            raise ExtractorError(
+                'No se pudo encontrar la configuración watch-config de Javtiful.',
+                expected=True,
+            )
+
+        cfg_video_id = str(cfg.get('videoId') or video_id)
+        ticket = str((cfg.get('playback') or {}).get('ticket') or '').strip()
+        if not ticket:
+            raise ExtractorError(
+                'No se encontró el ticket de reproducción de Javtiful.',
+                expected=True,
+            )
+
+        def _request_playback(current_ticket: str) -> Any:
+            return self._download_json(
+                f'{self._ORIGIN}/video/{cfg_video_id}/playback',
+                video_id,
+                note='Solicitando fuentes de video de Javtiful',
+                data=urlencode_postdata({'ticket': current_ticket}),
+                headers={
+                    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                    'Accept': 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Origin': self._ORIGIN,
+                    'Referer': url,
+                },
+                impersonate='chrome',
+                expected_status=409,
+            )
+
+        playback = _request_playback(ticket)
+        if isinstance(playback, dict) and not playback.get('success') and playback.get('renewTicket'):
+            playback = _request_playback(str(playback['renewTicket']))
+
+        if not isinstance(playback, dict) or not playback.get('success') or not playback.get('sources'):
+            raise ExtractorError(
+                'Javtiful no devolvió fuentes reproducibles para este video.',
+                expected=True,
+            )
+
+        stream_headers = {
+            'Origin': self._ORIGIN,
+            'Referer': f'{self._ORIGIN}/',
+        }
+        formats: List[Dict[str, Any]] = []
+        for idx, source in enumerate(playback['sources']):
+            if not isinstance(source, dict):
+                continue
+            src = source.get('src')
+            if not isinstance(src, str) or not src.strip():
+                continue
+
+            full_url = urljoin(self._ORIGIN, src.strip())
+            src_type = str(source.get('type') or '').lower()
+            height = int_or_none(source.get('size'))
+            label = str(source.get('label') or (f'{height}p' if height else f'src-{idx}'))
+
+            if 'mpegurl' in src_type or '.m3u8' in full_url.lower():
+                hls_formats = self._extract_m3u8_formats(
+                    full_url,
+                    video_id,
+                    'mp4',
+                    m3u8_id=label,
+                    headers=stream_headers,
+                    fatal=False,
+                )
+                for fmt in hls_formats:
+                    fmt.setdefault('http_headers', {}).update(stream_headers)
+                    fmt['impersonate'] = 'chrome'
+                formats.extend(hls_formats)
+            else:
+                ext = 'mp4' if ('mp4' in src_type or not src_type) else determine_ext(full_url, 'mp4')
+                formats.append({
+                    'url': full_url,
+                    'format_id': label,
+                    'format_note': label,
+                    'ext': ext,
+                    'height': height,
+                    'vcodec': 'h264' if ext == 'mp4' else 'unknown',
+                    'acodec': 'mp4a' if ext == 'mp4' else 'unknown',
+                    'http_headers': dict(stream_headers),
+                    'impersonate': 'chrome',
+                })
+
+        if not formats:
+            raise ExtractorError(
+                'No se encontraron formatos descargables en Javtiful.',
+                expected=True,
+            )
+
+        subtitles: Dict[str, List[Dict[str, Any]]] = {}
+        raw_subtitles = playback.get('subtitles')
+        if isinstance(raw_subtitles, list):
+            for sub in raw_subtitles:
+                if not isinstance(sub, dict):
+                    continue
+                sub_src = sub.get('src')
+                lang = str(sub.get('language') or '').strip()
+                if isinstance(sub_src, str) and sub_src.strip() and lang:
+                    subtitles.setdefault(lang, []).append({
+                        'url': urljoin(self._ORIGIN, sub_src.strip()),
+                        'name': sub.get('label'),
+                    })
+
+        ld_name = None
+        description = None
+        thumbnail = None
+        duration = None
+        timestamp = None
+        view_count = None
+        uploader = None
+
+        for ld_match in re.finditer(
+            r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+            webpage,
+            re.S,
+        ):
+            try:
+                ld_data = json.loads(ld_match.group(1))
+            except Exception:
+                continue
+            items = ld_data if isinstance(ld_data, list) else [ld_data]
+            for item in items:
+                if not isinstance(item, dict) or item.get('@type') != 'VideoObject':
+                    continue
+                ld_name = item.get('name') or ld_name
+                description = item.get('description') or description
+                thumb_raw = item.get('thumbnailUrl')
+                if isinstance(thumb_raw, list) and thumb_raw:
+                    thumbnail = thumb_raw[0]
+                elif isinstance(thumb_raw, str):
+                    thumbnail = thumb_raw
+                duration = parse_duration(item.get('duration')) or duration
+                timestamp = unified_timestamp(item.get('uploadDate')) or timestamp
+                stat = item.get('interactionStatistic')
+                if isinstance(stat, list) and stat:
+                    stat = stat[0]
+                if isinstance(stat, dict):
+                    view_count = int_or_none(stat.get('userInteractionCount'))
+                if isinstance(description, str) and not uploader:
+                    chan_match = re.search(r'Channel:\s*([^·\n]+)', description)
+                    if chan_match:
+                        uploader = chan_match.group(1).strip()
+                break
+
+        title = cfg.get('videoTitle') or ld_name
+        if not title:
+            title_match = re.search(r'<title>([^<]+)</title>', webpage)
+            if title_match:
+                title = re.sub(r'\s*\|\s*Javtiful\s*$', '', title_match.group(1), flags=re.I).strip()
+        if not title:
+            title = f'Javtiful {cfg_video_id}'
+
+        if not thumbnail and cfg.get('videoPoster'):
+            thumbnail = urljoin(self._ORIGIN, str(cfg['videoPoster']))
+
+        result: Dict[str, Any] = {
+            'id': cfg_video_id,
+            'title': title,
+            'description': description,
+            'thumbnail': thumbnail,
+            'duration': duration,
+            'timestamp': timestamp,
+            'view_count': view_count,
+            'uploader': uploader,
+            'channel': uploader,
+            'age_limit': 18,
+            'formats': formats,
+            'impersonate': 'chrome',
+            'http_headers': dict(stream_headers),
+        }
+        if subtitles:
+            result['subtitles'] = subtitles
+        return result
+
+
 def _apply_ytdlp_patches() -> None:
     """
     Aplica parches defensivos de compatibilidad sobre yt-dlp:
@@ -38,6 +262,7 @@ def _apply_ytdlp_patches() -> None:
       suscriptores (sub_only) vía web.kick.com/api/v1/stream/{id}/playback con session_token.
       Se intenta primero el extractor nativo y solo si falla se usa el HTML server-side de Next.js
       ('recording_url') como fallback.
+    - Registra JavtifulIE antes de GenericIE para soportar javtiful.com de forma nativa.
     """
     from yt_dlp.extractor.common import InfoExtractor
 
@@ -173,6 +398,19 @@ def _apply_ytdlp_patches() -> None:
             _defensive_kick_vod_extract._is_defensive_patched = True  # type: ignore[attr-defined]
             KickVODIE._real_extract = _defensive_kick_vod_extract  # type: ignore[method-assign]
             KickVODIE._is_defensive_patched = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    try:
+        from yt_dlp.extractor import import_extractors, _extractors_context
+
+        import_extractors()
+        extractors_map = _extractors_context.value
+        if 'JavtifulIE' not in extractors_map:
+            generic_ie = extractors_map.pop('GenericIE', None)
+            extractors_map['JavtifulIE'] = JavtifulIE
+            if generic_ie is not None:
+                extractors_map['GenericIE'] = generic_ie
     except Exception:
         pass
 
