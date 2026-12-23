@@ -248,9 +248,11 @@ class UniversalDownloader:
         platform: Optional[PlatformType] = None,
         prefix: str = "",
     ) -> str:
-        """Builds an output template, adding ID and byte-length cap for Twitter/X to avoid collisions."""
+        """Builds an output template, capping Twitter/X (120B + ID) and generic sites (160B) for Windows path safety."""
         if platform == PlatformType.TWITTER:
             return str(target_folder / f'{prefix}%(title).120B [%(id)s].%(ext)s')
+        if platform == PlatformType.GENERIC:
+            return str(target_folder / f'{prefix}%(title).160B.%(ext)s')
         return str(target_folder / f'{prefix}%(title)s.%(ext)s')
 
     def _get_target_folder(

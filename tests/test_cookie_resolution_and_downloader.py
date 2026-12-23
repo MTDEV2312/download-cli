@@ -553,6 +553,148 @@ class TestJavtifulExtraction(unittest.TestCase):
                 ie._real_extract('https://javtiful.com/video/105137/huntb-317-reducing-mosaic')
 
 
+class TestOneTwoThreeAVExtraction(unittest.TestCase):
+    """Verifies registration and native extraction of OneTwoThreeAVIE."""
+
+    def test_123av_extractor_registered_before_generic(self):
+        from yt_dlp.extractor import GenericIE, gen_extractor_classes
+        from core.extractor import OneTwoThreeAVIE, _apply_ytdlp_patches
+
+        _apply_ytdlp_patches()
+        classes = gen_extractor_classes()
+        self.assertIn(OneTwoThreeAVIE, classes)
+        self.assertLess(classes.index(OneTwoThreeAVIE), classes.index(GenericIE))
+        self.assertTrue(OneTwoThreeAVIE.suitable('https://123av.com/en/v/fc2-ppv-5011531'))
+        self.assertTrue(OneTwoThreeAVIE.suitable('https://www.123av.com/ja/v/dldss-600'))
+        self.assertTrue(OneTwoThreeAVIE.suitable('https://123av.com/v/abc-123'))
+        self.assertTrue(OneTwoThreeAVIE.suitable('https://123av.com/dm1/en/v/abc-123'))
+        self.assertTrue(OneTwoThreeAVIE.suitable('https://123av.ws/en/v/abc-123'))
+        self.assertFalse(OneTwoThreeAVIE.suitable('https://example.com/en/v/123'))
+
+    def test_123av_extracts_hls_and_metadata(self):
+        from core.extractor import OneTwoThreeAVIE
+
+        ie = OneTwoThreeAVIE()
+        poster_url = 'https://icdn.123av.me/img2/s500/47/fc2-ppv-5011531/cover.jpg?6b2ad0de'
+        embed_url = (
+            'https://sadie-shop.site/e/7N1LZE'
+            '?poster=https%3A%2F%2Ficdn.123av.me%2Fimg2%2Fs500%2F47%2Ffc2-ppv-5011531%2Fcover.jpg%3F6b2ad0de'
+        )
+        escaped_episodes = (
+            r'[{\u0022number\u0022:1,\u0022name\u0022:\u00221\u0022,\u0022url\u0022:\u0022'
+            r'https:\/\/sadie-shop.site\/e\/7N1LZE?poster=https%3A%2F%2Ficdn.123av.me%2Fimg2%2Fs500%2F47%2Ffc2-ppv-5011531%2Fcover.jpg%3F6b2ad0de'
+            r'\u0022}]'
+        )
+        sample_html = (
+            '<html><head><title>Fallback &amp;#039;Title&amp;#039; — 123AV</title></head><body>'
+            f'<div class="watch__main" x-data="player(JSON.parse(\'{escaped_episodes}\'), 1169690, \'fc2-ppv-5011531\')">'
+            '<div class="player" style="background-image:url(\'https://icdn.123av.me/fallback.jpg\')"></div>'
+            '<h1 class="watch__title">FC2-PPV-5011531 — She&#039;s great!</h1>'
+            '<span class="watch__metaitem">114.5K views</span>'
+            '<dl class="watch__info">'
+            '<div class="watch__info-row"><dt>Release date</dt><dd>2026-11-20</dd></div>'
+            '<div class="watch__info-row"><dt>Duration</dt><dd>59:28</dd></div>'
+            '<div class="watch__info-row"><dt>Maker</dt><dd class="chips"><a class="chip" href="/en/makers/fc2">FC2</a></dd></div>'
+            '</dl></div></body></html>'
+        )
+        stream_json = {
+            'status': 'ok',
+            'media': {
+                'stream': 'https://e4g6.brightpurelight.site/oo5/tok/video.m3u8',
+                'vtt': 'https://e4g6.brightpurelight.site/oo5/tok/preview.vtt',
+            },
+        }
+        mock_formats = [
+            {
+                'format_id': 'ep1-2816',
+                'url': 'https://e4g6.brightpurelight.site/oo5/tok/qc/v.m3u8',
+                'height': 720,
+                'width': 1280,
+                'ext': 'mp4',
+            }
+        ]
+
+        with patch.object(ie, '_download_webpage', return_value=sample_html):
+            with patch.object(ie, '_download_json', return_value=stream_json) as mock_json:
+                with patch.object(ie, '_extract_m3u8_formats', return_value=mock_formats):
+                    info = ie._real_extract('https://123av.com/en/v/fc2-ppv-5011531')
+
+        called_url = mock_json.call_args.args[0]
+        called_headers = mock_json.call_args.kwargs['headers']
+        self.assertTrue(called_url.startswith('https://sadie-shop.site/stream?'))
+        self.assertIn('id=7N1LZE', called_url)
+        self.assertEqual(called_headers['Origin'], 'https://sadie-shop.site')
+        self.assertEqual(called_headers['Referer'], embed_url)
+
+        self.assertEqual(info['id'], 'fc2-ppv-5011531')
+        self.assertEqual(info['title'], "FC2-PPV-5011531 — She's great!")
+        self.assertEqual(info['duration'], 3568)
+        self.assertEqual(info['upload_date'], '20261120')
+        self.assertEqual(info['view_count'], 114500)
+        self.assertEqual(info['uploader'], 'FC2')
+        self.assertEqual(info['thumbnail'], poster_url)
+        self.assertEqual(info['formats'][0]['http_headers']['Origin'], 'https://sadie-shop.site')
+        self.assertEqual(info['formats'][0]['http_headers']['Referer'], 'https://sadie-shop.site/')
+        self.assertEqual(info['formats'][0]['impersonate'], 'chrome')
+
+    def test_123av_multi_episode_returns_playlist(self):
+        from core.extractor import OneTwoThreeAVIE
+
+        ie = OneTwoThreeAVIE()
+        escaped_episodes = (
+            r'[{\u0022number\u0022:1,\u0022name\u0022:\u00221\u0022,\u0022url\u0022:\u0022https:\/\/sadie-shop.site\/e\/AAA111\u0022},'
+            r'{\u0022number\u0022:2,\u0022name\u0022:\u00222\u0022,\u0022url\u0022:\u0022https:\/\/sadie-shop.site\/e\/BBB222\u0022}]'
+        )
+        sample_html = (
+            f'<div x-data="player(JSON.parse(\'{escaped_episodes}\'), 1, \'multi-001\')">'
+            '<h1 class="watch__title">MULTI-001</h1></div>'
+        )
+        stream_responses = [
+            {'status': 'ok', 'media': {'stream': 'https://cdn.example/1/video.m3u8'}},
+            {'status': 'ok', 'media': {'stream': 'https://cdn.example/2/video.m3u8'}},
+        ]
+
+        with patch.object(ie, '_download_webpage', return_value=sample_html):
+            with patch.object(ie, '_download_json', side_effect=stream_responses):
+                with patch.object(
+                    ie,
+                    '_extract_m3u8_formats',
+                    side_effect=[[{'format_id': 'ep1-1000', 'url': 'https://cdn.example/1/v.m3u8', 'ext': 'mp4'}],
+                                 [{'format_id': 'ep2-1000', 'url': 'https://cdn.example/2/v.m3u8', 'ext': 'mp4'}]],
+                ):
+                    info = ie._real_extract('https://123av.com/en/v/multi-001')
+
+        self.assertEqual(info['_type'], 'playlist')
+        self.assertEqual(info['id'], 'multi-001')
+        self.assertEqual(len(info['entries']), 2)
+        self.assertEqual(info['entries'][0]['id'], 'multi-001-ep1')
+        self.assertEqual(info['entries'][1]['id'], 'multi-001-ep2')
+        self.assertEqual(info['entries'][0]['title'], 'MULTI-001 - Episode 1')
+        self.assertEqual(info['entries'][1]['title'], 'MULTI-001 - Episode 2')
+
+    def test_123av_raises_on_missing_player_data(self):
+        from yt_dlp.utils import ExtractorError
+        from core.extractor import OneTwoThreeAVIE
+
+        ie = OneTwoThreeAVIE()
+        with patch.object(ie, '_download_webpage', return_value='<html><body>No player</body></html>'):
+            with self.assertRaises(ExtractorError):
+                ie._real_extract('https://123av.com/en/v/fc2-ppv-5011531')
+
+    def test_123av_raises_when_stream_api_returns_no_media(self):
+        from yt_dlp.utils import ExtractorError
+        from core.extractor import OneTwoThreeAVIE
+
+        ie = OneTwoThreeAVIE()
+        escaped_episodes = r'[{\u0022number\u0022:1,\u0022name\u0022:\u00221\u0022,\u0022url\u0022:\u0022https:\/\/sadie-shop.site\/e\/7N1LZE\u0022}]'
+        sample_html = f'<div x-data="player(JSON.parse(\'{escaped_episodes}\'), 1, \'fc2-ppv-5011531\')"></div>'
+        for empty_resp in ({}, None):
+            with patch.object(ie, '_download_webpage', return_value=sample_html):
+                with patch.object(ie, '_download_json', return_value=empty_resp):
+                    with self.assertRaises(ExtractorError):
+                        ie._real_extract('https://123av.com/en/v/fc2-ppv-5011531')
+
+
 class TestCookielessFirstStrategy(unittest.TestCase):
     """Verifica que todas las descargas intenten primero sin cookies y usen cookies solo como fallback."""
 
@@ -640,6 +782,10 @@ class TestTwitterAndCookieIsolationFixes(unittest.TestCase):
         self.assertEqual(
             downloader._get_output_template(target, PlatformType.YOUTUBE),
             str(target / "%(title)s.%(ext)s"),
+        )
+        self.assertEqual(
+            downloader._get_output_template(target, PlatformType.GENERIC),
+            str(target / "%(title).160B.%(ext)s"),
         )
 
     def test_download_video_twitter_sets_check_formats_and_skips_archived_embed(self):

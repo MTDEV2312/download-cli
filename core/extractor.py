@@ -3,16 +3,18 @@ Módulo de extracción de metadatos, visualización de streams y selector intera
 Soporta YouTube, TikTok, Instagram, Twitter/X, Twitch, SoundCloud, Bandcamp, Vimeo, Kick, streams HLS/DASH y web genérica.
 """
 
+import html
 import json
 import re
 from typing import Optional, Dict, Any, List, Tuple
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import yt_dlp
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import (
     ExtractorError,
     determine_ext,
     int_or_none,
+    parse_count,
     parse_duration,
     unified_timestamp,
     urlencode_postdata,
@@ -253,6 +255,244 @@ class JavtifulIE(InfoExtractor):
         return result
 
 
+class OneTwoThreeAVIE(InfoExtractor):
+    """Native yt-dlp extractor for 123av.com and 123av.ws video pages."""
+
+    IE_NAME = '123av'
+    IE_DESC = '123AV'
+    _VALID_URL = r'https?://(?:www\.)?123av\.(?:com|ws)/(?:dm\d+/)?(?:[a-z]{2}(?:-[a-z]{2})?/)?v/(?P<id>[^/?#]+)(?:[?#].*)?$'
+
+    @staticmethod
+    def _parse_episodes(webpage: str) -> List[Dict[str, Any]]:
+        match = re.search(
+            r'x-data="player\(\s*JSON\.parse\(\s*\'((?:\\.|[^\'\\])*)\'\s*\)',
+            webpage,
+            re.S,
+        )
+        if not match:
+            raise ExtractorError(
+                'No se pudo encontrar la configuración del reproductor de 123AV.',
+                expected=True,
+            )
+
+        raw = html.unescape(match.group(1))
+        normalized = re.sub(
+            r'\\(.)|"',
+            lambda m: "'" if m.group(1) == "'" else (m.group(0) if m.group(1) else '\\"'),
+            raw,
+        )
+        try:
+            inner_json = json.loads(f'"{normalized}"')
+            episodes = json.loads(inner_json)
+        except Exception as exc:
+            raise ExtractorError(
+                'No se pudo encontrar la configuración del reproductor de 123AV.',
+                expected=True,
+            ) from exc
+
+        if not isinstance(episodes, list):
+            raise ExtractorError(
+                'No se pudo encontrar la configuración del reproductor de 123AV.',
+                expected=True,
+            )
+        return [ep for ep in episodes if isinstance(ep, dict)]
+
+    @staticmethod
+    def _extract_dd_text(webpage: str, label: str) -> Optional[str]:
+        match = re.search(
+            rf'<dt>\s*{re.escape(label)}\s*</dt>\s*<dd[^>]*>(.*?)</dd>',
+            webpage,
+            re.S | re.I,
+        )
+        if not match:
+            return None
+        cleaned = re.sub(r'<[^>]+>', ' ', match.group(1))
+        cleaned = html.unescape(re.sub(r'\s+', ' ', cleaned)).strip()
+        return cleaned or None
+
+    def _extract_episode_formats(
+        self,
+        embed_url: str,
+        video_id: str,
+        ep_label: str,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, str], Optional[str]]:
+        parsed = urlparse(embed_url.strip())
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            return ([], {}, None)
+
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        poster = params.get('poster') or None
+
+        hash_match = re.search(r'/e/([A-Za-z0-9_]+)', parsed.path)
+        if not hash_match:
+            return ([], {}, poster)
+        hash_id = hash_match.group(1)
+
+        embed_origin = f'{parsed.scheme}://{parsed.netloc}'
+        params['id'] = hash_id
+        stream_api_url = f'{embed_origin}/stream?{urlencode(params)}'
+
+        data = self._download_json(
+            stream_api_url,
+            video_id,
+            note=f'Solicitando stream de 123AV ({ep_label})',
+            headers={
+                'Accept': 'application/json',
+                'Origin': embed_origin,
+                'Referer': embed_url,
+            },
+            impersonate='chrome',
+            fatal=False,
+        )
+        if not isinstance(data, dict) or not isinstance(data.get('media'), dict):
+            return ([], {}, poster)
+
+        stream_url = data['media'].get('stream')
+        if not isinstance(stream_url, str) or not stream_url.strip():
+            return ([], {}, poster)
+
+        full_stream_url = urljoin(embed_origin, stream_url.strip())
+        stream_headers = {
+            'Origin': embed_origin,
+            'Referer': f'{embed_origin}/',
+        }
+
+        if '.m3u8' in full_stream_url.lower():
+            formats = self._extract_m3u8_formats(
+                full_stream_url,
+                video_id,
+                'mp4',
+                m3u8_id=ep_label,
+                headers=stream_headers,
+                fatal=False,
+            )
+            for fmt in formats:
+                fmt.setdefault('http_headers', {}).update(stream_headers)
+                fmt['impersonate'] = 'chrome'
+        else:
+            ext = determine_ext(full_stream_url, 'mp4')
+            formats = [{
+                'url': full_stream_url,
+                'format_id': ep_label,
+                'ext': ext,
+                'http_headers': dict(stream_headers),
+                'impersonate': 'chrome',
+            }]
+
+        return (formats, stream_headers, poster)
+
+    def _real_extract(self, url: str) -> Dict[str, Any]:
+        video_id = self._match_id(url)
+        webpage = self._download_webpage(
+            url,
+            video_id,
+            note='Downloading 123AV webpage',
+            impersonate='chrome',
+        )
+
+        episodes = self._parse_episodes(webpage)
+
+        title = None
+        h1_match = re.search(
+            r'<h1[^>]*class=["\'][^"\']*watch__title[^"\']*["\'][^>]*>(.*?)</h1>',
+            webpage,
+            re.S | re.I,
+        )
+        if h1_match:
+            raw_h1 = re.sub(r'<[^>]+>', '', h1_match.group(1))
+            title = html.unescape(raw_h1).strip() or None
+
+        if not title:
+            og_match = re.search(
+                r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+                webpage,
+                re.I,
+            )
+            title_tag_match = re.search(r'<title>([^<]+)</title>', webpage, re.I)
+            raw_title = og_match.group(1) if og_match else (title_tag_match.group(1) if title_tag_match else None)
+            if raw_title:
+                cleaned_title = html.unescape(html.unescape(raw_title)).strip()
+                cleaned_title = re.sub(r'\s*[—–|-]\s*123AV\s*$', '', cleaned_title, flags=re.I).strip()
+                title = cleaned_title or None
+
+        if not title:
+            title = f'123AV {video_id}'
+
+        fallback_thumbnail = None
+        bg_match = re.search(
+            r'<div[^>]*class=["\'][^"\']*player[^"\']*["\'][^>]*style=["\'][^"\']*background-image\s*:\s*url\((["\']?)(https?://[^)\'"]+)\1\)',
+            webpage,
+            re.I,
+        )
+        if bg_match:
+            fallback_thumbnail = html.unescape(bg_match.group(2))
+
+        upload_date = None
+        release_match = re.search(
+            r'<dt>\s*Release date\s*</dt>\s*<dd[^>]*>\s*(\d{4}-\d{2}-\d{2})\s*</dd>',
+            webpage,
+            re.S | re.I,
+        )
+        if release_match:
+            upload_date = release_match.group(1).replace('-', '')
+
+        duration_str = self._extract_dd_text(webpage, 'Duration')
+        duration = parse_duration(duration_str) if duration_str else None
+        uploader = self._extract_dd_text(webpage, 'Maker')
+
+        view_count = None
+        views_match = re.search(r'(\d+(?:[.,]\d+)?\s*[KMBkmb]?)\s+views', webpage, re.I)
+        if views_match:
+            view_count = parse_count(views_match.group(1))
+
+        entries: List[Dict[str, Any]] = []
+        for idx, ep in enumerate(episodes, 1):
+            embed_url = ep.get('url')
+            if not isinstance(embed_url, str) or not embed_url.strip():
+                continue
+
+            ep_num = ep.get('number') or idx
+            ep_name = str(ep.get('name') or ep_num)
+            ep_label = f'ep{ep_num}'
+
+            formats, stream_headers, poster = self._extract_episode_formats(
+                embed_url,
+                video_id,
+                ep_label,
+            )
+            if not formats:
+                continue
+
+            entries.append({
+                'id': f'{video_id}-ep{ep_num}',
+                'title': f'{title} - Episode {ep_name}',
+                'thumbnail': poster or fallback_thumbnail,
+                'duration': duration,
+                'upload_date': upload_date,
+                'view_count': view_count,
+                'uploader': uploader,
+                'channel': uploader,
+                'age_limit': 18,
+                'formats': formats,
+                'impersonate': 'chrome',
+                'http_headers': dict(stream_headers),
+            })
+
+        if not entries:
+            raise ExtractorError(
+                '123AV no devolvió fuentes reproducibles para este video.',
+                expected=True,
+            )
+
+        if len(entries) == 1:
+            entry = entries[0]
+            entry['id'] = video_id
+            entry['title'] = title
+            return entry
+
+        return self.playlist_result(entries, video_id, title)
+
+
 def _apply_ytdlp_patches() -> None:
     """
     Aplica parches defensivos de compatibilidad sobre yt-dlp:
@@ -262,7 +502,7 @@ def _apply_ytdlp_patches() -> None:
       suscriptores (sub_only) vía web.kick.com/api/v1/stream/{id}/playback con session_token.
       Se intenta primero el extractor nativo y solo si falla se usa el HTML server-side de Next.js
       ('recording_url') como fallback.
-    - Registra JavtifulIE antes de GenericIE para soportar javtiful.com de forma nativa.
+    - Registra JavtifulIE y OneTwoThreeAVIE antes de GenericIE para soportar javtiful.com y 123av.com/ws de forma nativa.
     """
     from yt_dlp.extractor.common import InfoExtractor
 
@@ -406,9 +646,14 @@ def _apply_ytdlp_patches() -> None:
 
         import_extractors()
         extractors_map = _extractors_context.value
-        if 'JavtifulIE' not in extractors_map:
+        custom_extractors = (
+            ('JavtifulIE', JavtifulIE),
+            ('OneTwoThreeAVIE', OneTwoThreeAVIE),
+        )
+        if any(name not in extractors_map for name, _ in custom_extractors):
             generic_ie = extractors_map.pop('GenericIE', None)
-            extractors_map['JavtifulIE'] = JavtifulIE
+            for name, ie_cls in custom_extractors:
+                extractors_map.setdefault(name, ie_cls)
             if generic_ie is not None:
                 extractors_map['GenericIE'] = generic_ie
     except Exception:
