@@ -10,6 +10,7 @@ from core.downloader import (
 )
 from core.cookies import (
     get_cookie_opts,
+    isolated_cookie_opts,
     check_cookies_status,
     parse_browser_spec,
     get_available_browser_profiles,
@@ -32,6 +33,7 @@ __all__ = [
     'MediaDownloader',
     'calculate_pacing_delay',
     'get_cookie_opts',
+    'isolated_cookie_opts',
     'check_cookies_status',
     'parse_browser_spec',
     'get_available_browser_profiles',

@@ -593,8 +593,14 @@ class TestUniversalDownloaderCore(unittest.TestCase):
         ig_fmt = self.downloader._get_format_string('best', audio_only=False, platform=PlatformType.INSTAGRAM)
         self.assertEqual(ig_fmt, 'b/best')
 
-        tw_fmt = self.downloader._get_format_string('720', audio_only=False, platform=PlatformType.TWITTER)
-        self.assertEqual(tw_fmt, 'b[height<=720]/best/b')
+        tw_fmt = self.downloader._get_format_string('720', audio_only=False, allow_merge=True, platform=PlatformType.TWITTER)
+        self.assertEqual(tw_fmt, 'bv*[height<=720]+ba/b[height<=720]/best')
+
+        tw_best = self.downloader._get_format_string('best', audio_only=False, allow_merge=True, platform=PlatformType.TWITTER)
+        self.assertEqual(tw_best, 'bv*+ba/b/best')
+
+        tw_nomerge = self.downloader._get_format_string('720', audio_only=False, allow_merge=False, platform=PlatformType.TWITTER)
+        self.assertEqual(tw_nomerge, 'b[height<=720]/best/b')
 
         ds_fmt = self.downloader._get_format_string('best', audio_only=False, platform=PlatformType.DIRECT_STREAM)
         self.assertEqual(ds_fmt, 'b/best')

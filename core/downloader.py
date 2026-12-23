@@ -5,6 +5,7 @@ y lotes concurrentes multihilo para YouTube, TikTok, Instagram, Twitter/X, Twitc
 Bandcamp, Vimeo, Kick, streams directos HLS/DASH y web genérica.
 """
 
+import contextlib
 import os
 import re
 import sys
@@ -39,7 +40,7 @@ from ui.progress import (
     RichConcurrentBatchProgress,
 )
 from ui.notifier import show_desktop_notification, get_notification_title
-from core.cookies import get_cookie_opts
+from core.cookies import get_cookie_opts, isolated_cookie_opts
 from core.extractor import (
     get_raw_info,
     get_video_info,
@@ -219,6 +220,39 @@ class UniversalDownloader:
             return False
         return False
 
+    def _is_media_id_in_archive(self, media_id: Optional[str]) -> bool:
+        """Checks whether a specific media ID is already recorded in .download_archive.txt."""
+        if not media_id or not self.archive_file or not self.archive_file.exists():
+            return False
+        target = str(media_id).strip()
+        if not target:
+            return False
+        try:
+            with open(self.archive_file, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith('#'):
+                        continue
+                    parts = stripped.split()
+                    if len(parts) >= 2 and parts[1] == target:
+                        return True
+                    if len(parts) == 1 and parts[0] == target:
+                        return True
+        except Exception:
+            return False
+        return False
+
+    def _get_output_template(
+        self,
+        target_folder: Path,
+        platform: Optional[PlatformType] = None,
+        prefix: str = "",
+    ) -> str:
+        """Builds an output template, adding ID and byte-length cap for Twitter/X to avoid collisions."""
+        if platform == PlatformType.TWITTER:
+            return str(target_folder / f'{prefix}%(title).120B [%(id)s].%(ext)s')
+        return str(target_folder / f'{prefix}%(title)s.%(ext)s')
+
     def _get_target_folder(
         self,
         audio_only: bool = False,
@@ -311,7 +345,7 @@ class UniversalDownloader:
             return 'bestaudio/best'
 
         # Plataformas con streams progresivos directos
-        if platform in (PlatformType.TIKTOK, PlatformType.INSTAGRAM, PlatformType.TWITTER, PlatformType.DIRECT_STREAM):
+        if platform in (PlatformType.TIKTOK, PlatformType.INSTAGRAM, PlatformType.DIRECT_STREAM):
             if quality == 'best':
                 return 'b/best'
             return f"b[height<={quality}]/best/b"
@@ -449,7 +483,7 @@ class UniversalDownloader:
             
             ydl_opts: Dict[str, Any] = {
                 'format': self._get_format_string(quality, audio_only, allow_merge=has_ffmpeg, platform=platform_type),
-                'outtmpl': str(target_folder / '%(title)s.%(ext)s'),
+                'outtmpl': self._get_output_template(target_folder, platform_type),
                 'quiet': True,
                 'no_warnings': True,
                 'noprogress': True,
@@ -468,6 +502,9 @@ class UniversalDownloader:
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
                 },
             }
+
+            if platform_type == PlatformType.TWITTER:
+                ydl_opts['check_formats'] = 'selected'
             
             if archive_active and self.archive_file:
                 ydl_opts['download_archive'] = str(self.archive_file)
@@ -504,28 +541,72 @@ class UniversalDownloader:
                             'format': 'srt'
                         })
 
-            # Cookies: si info_dict ya fue autenticado previamente, reutilizar sus cookies
-            using_cookies = False
-            if info_dict and info_dict.get('_used_cookies') and info_dict.get('_cookie_opts'):
-                ydl_opts.update(info_dict['_cookie_opts'])
-                using_cookies = True
-            
-            # Reutilizar info_dict si ya fue obtenido en el selector interactivo o extraer con fallback
-            info = info_dict
-            active_client = None
-            if info is None:
-                # Fase 1: Intento sin cookies
-                with self.console.status(f"[bold cyan]📥 Obteniendo información de {platform_name}...", spinner="dots"):
-                    info, active_client = extract_info_with_client_fallback(
-                        url,
-                        base_ydl_opts=dict(ydl_opts),
-                        console_instance=self.console,
-                        suppress_error_log=True
-                    )
-            
-            if info is None:
-                # Comprobar si se trata de un elemento ya registrado en el download_archive
-                if archive_active and self._is_in_download_archive(url):
+            with contextlib.ExitStack() as cookie_stack:
+                # Cookies: si info_dict ya fue autenticado previamente, reutilizar sus cookies
+                using_cookies = False
+                if info_dict and info_dict.get('_used_cookies') and info_dict.get('_cookie_opts'):
+                    safe_cookie_opts = cookie_stack.enter_context(isolated_cookie_opts(info_dict['_cookie_opts']))
+                    ydl_opts.update(safe_cookie_opts)
+                    using_cookies = True
+                
+                # Reutilizar info_dict si ya fue obtenido en el selector interactivo o extraer con fallback
+                info = info_dict
+                active_client = None
+                if info is None:
+                    # Fase 1: Intento sin cookies
+                    with self.console.status(f"[bold cyan]📥 Obteniendo información de {platform_name}...", spinner="dots"):
+                        info, active_client = extract_info_with_client_fallback(
+                            url,
+                            base_ydl_opts=dict(ydl_opts),
+                            console_instance=self.console,
+                            suppress_error_log=True
+                        )
+                
+                if info is None:
+                    # Comprobar si se trata de un elemento ya registrado en el download_archive
+                    if archive_active and self._is_in_download_archive(url):
+                        print_info_panel(
+                            "El contenido ya fue descargado previamente (registrado en el historial de descargas).",
+                            "Descarga Omitida",
+                            console_instance=self.console
+                        )
+                        return True
+
+                    # Fase 2: Si falló sin cookies, reintentar con cookies si están disponibles
+                    if not using_cookies:
+                        cookie_opts = self._get_cookie_opts(url=url, cookies_from=cookies_from, cookies_file=cookies_file)
+                        if cookie_opts:
+                            self.console.print("[dim cyan]ℹ️ Extracción sin cookies falló o requiere sesión. Reintentando con cookies...[/dim cyan]")
+                            safe_cookie_opts = cookie_stack.enter_context(isolated_cookie_opts(cookie_opts))
+                            ydl_opts.update(safe_cookie_opts)
+                            using_cookies = True
+                            with self.console.status(f"[bold cyan]📥 Obteniendo información autenticada de {platform_name}...", spinner="dots"):
+                                info, active_client = extract_info_with_client_fallback(
+                                    url,
+                                    base_ydl_opts=dict(ydl_opts),
+                                    console_instance=self.console,
+                                    suppress_error_log=False
+                                )
+
+                if info is None:
+                    # Si no se recuperó ni con cookies, emitir diagnóstico final
+                    if not using_cookies:
+                        extract_info_with_client_fallback(
+                            url,
+                            base_ydl_opts=ydl_opts,
+                            console_instance=self.console,
+                            suppress_error_log=False
+                        )
+                    return False
+
+                video_entry = info['entries'][0] if 'entries' in info and info['entries'] else info
+                if (
+                    archive_active
+                    and video_entry.get('ext') is None
+                    and not video_entry.get('url')
+                    and not video_entry.get('requested_formats')
+                    and self._is_media_id_in_archive(str(video_entry.get('id') or ''))
+                ):
                     print_info_panel(
                         "El contenido ya fue descargado previamente (registrado en el historial de descargas).",
                         "Descarga Omitida",
@@ -533,116 +614,90 @@ class UniversalDownloader:
                     )
                     return True
 
-                # Fase 2: Si falló sin cookies, reintentar con cookies si están disponibles
-                if not using_cookies:
-                    cookie_opts = self._get_cookie_opts(url=url, cookies_from=cookies_from, cookies_file=cookies_file)
-                    if cookie_opts:
-                        self.console.print("[dim cyan]ℹ️ Extracción sin cookies falló o requiere sesión. Reintentando con cookies...[/dim cyan]")
-                        ydl_opts.update(cookie_opts)
-                        using_cookies = True
-                        with self.console.status(f"[bold cyan]📥 Obteniendo información autenticada de {platform_name}...", spinner="dots"):
-                            info, active_client = extract_info_with_client_fallback(
-                                url,
-                                base_ydl_opts=dict(ydl_opts),
-                                console_instance=self.console,
-                                suppress_error_log=False
-                            )
+                title = video_entry.get('title', 'Desconocido')
+                duration = video_entry.get('duration', 0)
+                uploader = video_entry.get('uploader') or video_entry.get('channel') or video_entry.get('artist') or video_entry.get('creator') or 'Desconocido'
+                
+                # Panel previo con detalles
+                tipo_desc = f"Audio {audio_format.upper()} ({audio_quality} kbps)" if audio_only else f"Video {quality}p"
+                subs_tag = f" • Subtítulos: {sub_lang}" if subtitles and not audio_only else ""
+                meta_info = (
+                    f"[bold white]🌐 Plataforma:[/bold white] {badge_rich}\n"
+                    f"[bold white]📺 Título:[/bold white] [bold cyan]{title}[/bold cyan]\n"
+                    f"[bold white]👤 Autor / Canal:[/bold white] [yellow]{uploader}[/yellow]    "
+                    f"[bold white]⏱️  Duración:[/bold white] [green]{format_duration(duration)}[/green]    "
+                    f"[bold white]⚙️  Formato:[/bold white] [magenta]{tipo_desc}{subs_tag}[/magenta]"
+                )
+                self.console.print(Panel(meta_info, title="[bold cyan]⬇️  Iniciando Descarga[/bold cyan]", border_style="cyan", expand=False))
 
-            if info is None:
-                # Si no se recuperó ni con cookies, emitir diagnóstico final
-                if not using_cookies:
-                    extract_info_with_client_fallback(
-                        url,
-                        base_ydl_opts=ydl_opts,
-                        console_instance=self.console,
-                        suppress_error_log=False
-                    )
-                return False
+                # Ejecución de descarga con barra de progreso Rich y fallback de streaming 403
+                download_done = False
+                candidates = [active_client] if active_client else []
+                for c_name in FALLBACK_PLAYER_CLIENTS:
+                    if c_name not in candidates:
+                        candidates.append(c_name)
 
-            video_entry = info['entries'][0] if 'entries' in info and info['entries'] else info
-            title = video_entry.get('title', 'Desconocido')
-            duration = video_entry.get('duration', 0)
-            uploader = video_entry.get('uploader') or video_entry.get('channel') or video_entry.get('artist') or video_entry.get('creator') or 'Desconocido'
-            
-            # Panel previo con detalles
-            tipo_desc = f"Audio {audio_format.upper()} ({audio_quality} kbps)" if audio_only else f"Video {quality}p"
-            subs_tag = f" • Subtítulos: {sub_lang}" if subtitles and not audio_only else ""
-            meta_info = (
-                f"[bold white]🌐 Plataforma:[/bold white] {badge_rich}\n"
-                f"[bold white]📺 Título:[/bold white] [bold cyan]{title}[/bold cyan]\n"
-                f"[bold white]👤 Autor / Canal:[/bold white] [yellow]{uploader}[/yellow]    "
-                f"[bold white]⏱️  Duración:[/bold white] [green]{format_duration(duration)}[/green]    "
-                f"[bold white]⚙️  Formato:[/bold white] [magenta]{tipo_desc}{subs_tag}[/magenta]"
-            )
-            self.console.print(Panel(meta_info, title="[bold cyan]⬇️  Iniciando Descarga[/bold cyan]", border_style="cyan", expand=False))
-
-            # Ejecución de descarga con barra de progreso Rich y fallback de streaming 403
-            download_done = False
-            candidates = [active_client] if active_client else []
-            for c_name in FALLBACK_PLAYER_CLIENTS:
-                if c_name not in candidates:
-                    candidates.append(c_name)
-
-            for cand_client in candidates:
-                if platform_type == PlatformType.YOUTUBE and cand_client:
-                    ext_args = dict(ydl_opts.get('extractor_args', {}))
-                    yt_args = dict(ext_args.get('youtube', {}))
-                    yt_args['player_client'] = [cand_client]
-                    ext_args['youtube'] = yt_args
-                    ydl_opts['extractor_args'] = ext_args
-
-                try:
-                    with progress_manager.progress:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            ydl.process_ie_result(info, download=True)
-                            filename = ydl.prepare_filename(video_entry)
-                            if audio_only:
-                                audio_ext = 'm4a' if audio_format.lower() == 'aac' else audio_format.lower()
-                                filename = str(Path(filename).with_suffix(f'.{audio_ext}'))
-                    download_done = True
-                    break
-                except Exception as stream_err:
-                    err_str = str(stream_err).lower()
-                    if ("403" in err_str or "forbidden" in err_str) and platform_type == PlatformType.YOUTUBE and cand_client != candidates[-1]:
-                        self.console.print(f"[dim cyan]ℹ️ Error 403 en streaming. Rotando a cliente: '{candidates[candidates.index(cand_client)+1]}'[/dim cyan]")
-                        # Re-extraer metadatos con el nuevo cliente para refrescar URLs de stream
-                        next_client = candidates[candidates.index(cand_client)+1]
+                for cand_client in candidates:
+                    if platform_type == PlatformType.YOUTUBE and cand_client:
                         ext_args = dict(ydl_opts.get('extractor_args', {}))
                         yt_args = dict(ext_args.get('youtube', {}))
-                        yt_args['player_client'] = [next_client]
+                        yt_args['player_client'] = [cand_client]
                         ext_args['youtube'] = yt_args
                         ydl_opts['extractor_args'] = ext_args
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl_refresh:
-                            refreshed_info = ydl_refresh.extract_info(url, download=False)
-                            if refreshed_info:
-                                info = refreshed_info
-                                video_entry = info['entries'][0] if 'entries' in info and info['entries'] else info
-                        continue
-                    else:
-                        if not using_cookies:
-                            cookie_opts = self._get_cookie_opts(url=url, cookies_from=cookies_from, cookies_file=cookies_file)
-                            if cookie_opts:
-                                self.console.print("[dim cyan]ℹ️ Descarga de stream sin cookies rechazada. Reintentando con sesión de cookies...[/dim cyan]")
-                                ydl_opts.update(cookie_opts)
-                                using_cookies = True
-                                try:
-                                    with yt_dlp.YoutubeDL(ydl_opts) as ydl_auth_refresh:
-                                        refreshed_info = ydl_auth_refresh.extract_info(url, download=False)
-                                        if refreshed_info:
-                                            info = refreshed_info
-                                            video_entry = info['entries'][0] if 'entries' in info and info['entries'] else info
-                                    with progress_manager.progress:
-                                        with yt_dlp.YoutubeDL(ydl_opts) as ydl_auth_dl:
-                                            ydl_auth_dl.process_ie_result(info, download=True)
-                                            filename = ydl_auth_dl.prepare_filename(video_entry)
-                                            if audio_only:
-                                                audio_ext = 'm4a' if audio_format.lower() == 'aac' else audio_format.lower()
-                                                filename = str(Path(filename).with_suffix(f'.{audio_ext}'))
-                                    download_done = True
-                                    break
-                                except Exception as auth_stream_err:
-                                    raise auth_stream_err
-                        raise stream_err
+
+                    try:
+                        with progress_manager.progress:
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                ydl.process_ie_result(info, download=True)
+                                filename = ydl.prepare_filename(video_entry)
+                                if audio_only:
+                                    audio_ext = 'm4a' if audio_format.lower() == 'aac' else audio_format.lower()
+                                    filename = str(Path(filename).with_suffix(f'.{audio_ext}'))
+                        download_done = True
+                        break
+                    except Exception as stream_err:
+                        err_str = str(stream_err).lower()
+                        if ("403" in err_str or "forbidden" in err_str) and platform_type == PlatformType.YOUTUBE and cand_client != candidates[-1]:
+                            self.console.print(f"[dim cyan]ℹ️ Error 403 en streaming. Rotando a cliente: '{candidates[candidates.index(cand_client)+1]}'[/dim cyan]")
+                            # Re-extraer metadatos con el nuevo cliente para refrescar URLs de stream
+                            next_client = candidates[candidates.index(cand_client)+1]
+                            ext_args = dict(ydl_opts.get('extractor_args', {}))
+                            yt_args = dict(ext_args.get('youtube', {}))
+                            yt_args['player_client'] = [next_client]
+                            ext_args['youtube'] = yt_args
+                            ydl_opts['extractor_args'] = ext_args
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl_refresh:
+                                refreshed_info = ydl_refresh.extract_info(url, download=False)
+                                if refreshed_info:
+                                    info = refreshed_info
+                                    video_entry = info['entries'][0] if 'entries' in info and info['entries'] else info
+                            continue
+                        else:
+                            if not using_cookies:
+                                cookie_opts = self._get_cookie_opts(url=url, cookies_from=cookies_from, cookies_file=cookies_file)
+                                if cookie_opts:
+                                    self.console.print("[dim cyan]ℹ️ Descarga de stream sin cookies rechazada. Reintentando con sesión de cookies...[/dim cyan]")
+                                    safe_cookie_opts = cookie_stack.enter_context(isolated_cookie_opts(cookie_opts))
+                                    ydl_opts.update(safe_cookie_opts)
+                                    using_cookies = True
+                                    try:
+                                        with yt_dlp.YoutubeDL(ydl_opts) as ydl_auth_refresh:
+                                            refreshed_info = ydl_auth_refresh.extract_info(url, download=False)
+                                            if refreshed_info:
+                                                info = refreshed_info
+                                                video_entry = info['entries'][0] if 'entries' in info and info['entries'] else info
+                                        with progress_manager.progress:
+                                            with yt_dlp.YoutubeDL(ydl_opts) as ydl_auth_dl:
+                                                ydl_auth_dl.process_ie_result(info, download=True)
+                                                filename = ydl_auth_dl.prepare_filename(video_entry)
+                                                if audio_only:
+                                                    audio_ext = 'm4a' if audio_format.lower() == 'aac' else audio_format.lower()
+                                                    filename = str(Path(filename).with_suffix(f'.{audio_ext}'))
+                                        download_done = True
+                                        break
+                                    except Exception as auth_stream_err:
+                                        raise auth_stream_err
+                            raise stream_err
 
             if not download_done:
                 return False
@@ -746,11 +801,12 @@ class UniversalDownloader:
                 cookie_opts = self._get_cookie_opts(url=url, cookies_from=cookies_from, cookies_file=cookies_file)
                 if cookie_opts:
                     self.console.print(f"[dim cyan]ℹ️ Lista no accesible sin cookies. Reintentando con sesión de cookies...[/dim cyan]")
-                    flat_opts.update(cookie_opts)
                     try:
-                        with self.console.status(f"[bold cyan]📥 Obteniendo información autenticada de la lista de {platform_name}...", spinner="dots"):
-                            with yt_dlp.YoutubeDL(flat_opts) as ydl:
-                                flat_info = ydl.extract_info(url, download=False)
+                        with isolated_cookie_opts(cookie_opts) as safe_cookie_opts:
+                            flat_opts.update(safe_cookie_opts)
+                            with self.console.status(f"[bold cyan]📥 Obteniendo información autenticada de la lista de {platform_name}...", spinner="dots"):
+                                with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                                    flat_info = ydl.extract_info(url, download=False)
                     except Exception:
                         flat_info = None
 
@@ -843,7 +899,7 @@ class UniversalDownloader:
                     logger = YtDlpQuietLogger()
                     item_ydl_opts: Dict[str, Any] = {
                         'format': self._get_format_string(quality, audio_only, allow_merge=has_ffmpeg, platform=platform_type),
-                        'outtmpl': str(playlist_folder / f'{item_num:03d} - %(title)s.%(ext)s'),
+                        'outtmpl': self._get_output_template(playlist_folder, platform_type, prefix=f'{item_num:03d} - '),
                         'quiet': True,
                         'no_warnings': True,
                         'noprogress': True,
@@ -862,6 +918,9 @@ class UniversalDownloader:
                             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
                         },
                     }
+
+                    if platform_type == PlatformType.TWITTER:
+                        item_ydl_opts['check_formats'] = 'selected'
 
                     if archive_active and self.archive_file:
                         item_ydl_opts['download_archive'] = str(self.archive_file)
@@ -896,13 +955,13 @@ class UniversalDownloader:
                                 })
 
                     # Configurar cookies si se activaron para este elemento
+                    item_cookie_opts: Dict[str, Any] = {}
                     if using_item_cookies:
                         item_cookie_opts = self._get_cookie_opts(
                             url=item_url,
                             cookies_from=curr_cookies_from or cookies_from,
                             cookies_file=curr_cookies_file or cookies_file
                         )
-                        item_ydl_opts.update(item_cookie_opts)
 
                     # Configurar cliente rotativo si aplica
                     if curr_client and platform_type == PlatformType.YOUTUBE:
@@ -913,8 +972,11 @@ class UniversalDownloader:
                         item_ydl_opts['extractor_args'] = ext_args
 
                     try:
-                        with yt_dlp.YoutubeDL(item_ydl_opts) as item_ydl:
-                            item_ydl.download([item_url])
+                        with isolated_cookie_opts(item_cookie_opts) as safe_cookie_opts:
+                            if safe_cookie_opts:
+                                item_ydl_opts.update(safe_cookie_opts)
+                            with yt_dlp.YoutubeDL(item_ydl_opts) as item_ydl:
+                                item_ydl.download([item_url])
                         item_success = True
                         item_reason = f"Completado ({time.time() - start_item_time:.1f}s)"
                         break
@@ -1161,7 +1223,7 @@ class UniversalDownloader:
                 logger = YtDlpQuietLogger()
                 ydl_opts: Dict[str, Any] = {
                     'format': self._get_format_string(quality, audio_only, allow_merge=has_ffmpeg, platform=item_platform),
-                    'outtmpl': str(item_folder / '%(title)s.%(ext)s'),
+                    'outtmpl': self._get_output_template(item_folder, item_platform),
                     'quiet': True,
                     'no_warnings': True,
                     'noprogress': True,
@@ -1180,6 +1242,9 @@ class UniversalDownloader:
                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
                     },
                 }
+
+                if item_platform == PlatformType.TWITTER:
+                    ydl_opts['check_formats'] = 'selected'
 
                 if archive_active and self.archive_file:
                     ydl_opts['download_archive'] = str(self.archive_file)
@@ -1224,11 +1289,12 @@ class UniversalDownloader:
                     # Fase 2: Si falló sin cookies, intentar con sesión de cookies si están disponibles
                     batch_cookie_opts = self._get_cookie_opts(url=url, cookies_from=cookies_from, cookies_file=cookies_file)
                     if batch_cookie_opts:
-                        ydl_opts_auth = dict(ydl_opts)
-                        ydl_opts_auth.update(batch_cookie_opts)
                         try:
-                            with yt_dlp.YoutubeDL(ydl_opts_auth) as ydl_auth:
-                                ydl_auth.download([url])
+                            with isolated_cookie_opts(batch_cookie_opts) as safe_cookie_opts:
+                                ydl_opts_auth = dict(ydl_opts)
+                                ydl_opts_auth.update(safe_cookie_opts)
+                                with yt_dlp.YoutubeDL(ydl_opts_auth) as ydl_auth:
+                                    ydl_auth.download([url])
                             success = True
                             err_msg = ""
                         except Exception as ex_auth:

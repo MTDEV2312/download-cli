@@ -26,6 +26,7 @@ from core.cookies import (
     inspect_cookie_file,
     find_cookie_file,
     get_cookie_opts,
+    isolated_cookie_opts,
     check_cookies_status,
 )
 from core.downloader import UniversalDownloader
@@ -596,6 +597,86 @@ class TestCookielessFirstStrategy(unittest.TestCase):
                     self.assertNotIn('cookiefile', first_opts)
                     second_opts = mock_extract.call_args_list[1][1]['base_ydl_opts']
                     self.assertIn('cookiefile', second_opts)
+
+
+class TestTwitterAndCookieIsolationFixes(unittest.TestCase):
+    """Covers isolated cookie copies, Twitter/X output template, check_formats, archived embeds, and error details."""
+
+    def test_isolated_cookie_opts_copies_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_file = Path(tmpdir) / "cookies_x.txt"
+            orig_file.write_text(SAMPLE_TWITTER_AUTH_COOKIES, encoding='utf-8')
+            temp_copy_path = None
+
+            with isolated_cookie_opts({'cookiefile': str(orig_file)}) as safe_opts:
+                temp_copy_path = Path(safe_opts['cookiefile'])
+                self.assertNotEqual(temp_copy_path.resolve(), orig_file.resolve())
+                self.assertEqual(temp_copy_path.name, "cookies_x.txt")
+                self.assertTrue(temp_copy_path.exists())
+                # Simulate yt-dlp overwriting the cookie file on exit
+                temp_copy_path.write_text("MUTATED", encoding='utf-8')
+
+            self.assertFalse(temp_copy_path.exists())
+            self.assertFalse(temp_copy_path.parent.exists())
+            self.assertEqual(orig_file.read_text(encoding='utf-8'), SAMPLE_TWITTER_AUTH_COOKIES)
+
+    def test_isolated_cookie_opts_passes_through_missing_file(self):
+        opts_in = {'cookiefile': 'cookies/nonexistent_mock.txt'}
+        with isolated_cookie_opts(opts_in) as safe_opts:
+            self.assertEqual(safe_opts['cookiefile'], 'cookies/nonexistent_mock.txt')
+            self.assertIsNot(safe_opts, opts_in)
+
+    def test_output_template_twitter_includes_id_and_cap(self):
+        downloader = UniversalDownloader(output_path="Descargas_Test")
+        target = Path("Descargas_Test/Videos/Twitter")
+        self.assertEqual(
+            downloader._get_output_template(target, PlatformType.TWITTER),
+            str(target / "%(title).120B [%(id)s].%(ext)s"),
+        )
+        self.assertEqual(
+            downloader._get_output_template(target, PlatformType.TWITTER, prefix="001 - "),
+            str(target / "001 - %(title).120B [%(id)s].%(ext)s"),
+        )
+        self.assertEqual(
+            downloader._get_output_template(target, PlatformType.YOUTUBE),
+            str(target / "%(title)s.%(ext)s"),
+        )
+
+    def test_download_video_twitter_sets_check_formats_and_skips_archived_embed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            downloader = UniversalDownloader(output_path=tmpdir, use_archive=True)
+            downloader.archive_file.write_text("twitter 2113685376871325696\n", encoding='utf-8')
+            url = "https://x.com/anston_nicholas/status/2113694501671961044/video/1"
+            archived_info = {
+                'id': '2113685376871325696',
+                'title': 'Archived embedded video',
+                'ext': None,
+            }
+            test_console = Console(file=StringIO(), force_terminal=False)
+            downloader.console = test_console
+
+            with patch('core.downloader.extract_info_with_client_fallback', return_value=(archived_info, None)) as mock_extract:
+                with patch('yt_dlp.YoutubeDL') as mock_ydl:
+                    ok = downloader.download_video(url, use_archive=True, notify=False)
+
+            self.assertTrue(ok)
+            opts_passed = mock_extract.call_args.kwargs['base_ydl_opts']
+            self.assertEqual(opts_passed.get('check_formats'), 'selected')
+            mock_ydl.return_value.__enter__.return_value.process_ie_result.assert_not_called()
+            self.assertIn("Descarga Omitida", test_console.file.getvalue())
+
+    def test_twitter_error_displays_technical_detail(self):
+        test_console = Console(file=StringIO(), force_terminal=False)
+        fake_err = Exception("HTTP Error 503: Response object too large")
+        handle_download_error(
+            fake_err,
+            "https://x.com/Arief98350545/status/2133578223518937564/video/1",
+            console_instance=test_console,
+        )
+        output = test_console.file.getvalue()
+        self.assertIn("cookies_x.txt", output)
+        self.assertIn("cookies_twitter.txt", output)
+        self.assertIn("HTTP Error 503: Response object too large", output)
 
 
 if __name__ == '__main__':

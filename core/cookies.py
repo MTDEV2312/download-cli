@@ -566,6 +566,31 @@ def get_cookie_opts(
     return opts
 
 
+@contextlib.contextmanager
+def isolated_cookie_opts(cookie_opts: Optional[Dict[str, Any]]):
+    """
+    Yields a copy of cookie_opts with any existing cookiefile copied to a temporary directory.
+    Prevents yt-dlp's YoutubeDLCookieJar.save() from overwriting or racing on the original file.
+    """
+    opts: Dict[str, Any] = dict(cookie_opts) if cookie_opts else {}
+    cookiefile = opts.get('cookiefile')
+    temp_dir: Optional[str] = None
+
+    if cookiefile:
+        src_path = Path(str(cookiefile))
+        if src_path.is_file():
+            temp_dir = tempfile.mkdtemp(prefix="ytdlp_cookies_")
+            temp_file = Path(temp_dir) / src_path.name
+            shutil.copy2(src_path, temp_file)
+            opts['cookiefile'] = str(temp_file)
+
+    try:
+        yield opts
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 def _count_valid_cookies_in_file(file_path: Path) -> Tuple[int, int]:
     """Retorna (número_de_cookies, tamaño_en_bytes) de un archivo de cookies Netscape"""
     if not file_path.exists():

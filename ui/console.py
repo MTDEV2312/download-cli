@@ -144,13 +144,16 @@ def handle_download_error(e: Exception, context_url: str = "", console_instance:
 
     # 5. Twitter / X: Contenido sensible, tweets eliminados o restricciones de sesión
     elif platform_type == PlatformType.TWITTER or "twitter" in err_lower or "x.com" in err_lower:
+        short_err = err_msg.strip()[:300]
+        detail_suffix = f"\n\n[bold white]Detalle técnico:[/bold white] [dim]{short_err}[/dim]" if short_err else ""
         print_error(
             "Contenido restringido o no disponible en Twitter / X",
             "El tweet contiene material sensible (NSFW), requiere sesión activa para visualizarse, pertenece a una cuenta protegida o ha sido eliminado.\n\n"
             "💡 [bold cyan]Soluciones recomendadas:[/bold cyan]\n"
             "  1. Autentica con tu navegador: [bold white]--cookies-from chrome[/bold white] (o firefox, edge)\n"
             "  2. O guarda tus cookies en [bold white]cookies_twitter.txt[/bold white], [bold white]cookies_x.txt[/bold white] o [bold white]cookies.txt[/bold white].\n"
-            "  3. Verifica en el navegador que el tweet aún exista y esté visible públicamente.",
+            "  3. Verifica en el navegador que el tweet aún exista y esté visible públicamente."
+            + detail_suffix,
             console_instance=c
         )
 

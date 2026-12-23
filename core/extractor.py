@@ -24,7 +24,7 @@ from rich.prompt import Prompt, Confirm
 
 from ui.console import console, handle_download_error
 from ui.progress import YtDlpQuietLogger
-from core.cookies import get_cookie_opts
+from core.cookies import get_cookie_opts, isolated_cookie_opts
 from utils.formatters import (
     format_duration,
     format_bytes,
@@ -576,14 +576,15 @@ def get_raw_info(
 
         if cookie_opts:
             c.print("[dim cyan]ℹ️ Extracción sin cookies falló o requiere sesión. Reintentando con cookies...[/dim cyan]")
-            ydl_opts_cookies = dict(base_ydl_opts)
-            ydl_opts_cookies.update(cookie_opts)
-            info_cookies, _ = extract_info_with_client_fallback(
-                url,
-                base_ydl_opts=ydl_opts_cookies,
-                console_instance=c,
-                suppress_error_log=False
-            )
+            with isolated_cookie_opts(cookie_opts) as safe_cookie_opts:
+                ydl_opts_cookies = dict(base_ydl_opts)
+                ydl_opts_cookies.update(safe_cookie_opts)
+                info_cookies, _ = extract_info_with_client_fallback(
+                    url,
+                    base_ydl_opts=ydl_opts_cookies,
+                    console_instance=c,
+                    suppress_error_log=False
+                )
             if info_cookies is not None:
                 info_cookies['_used_cookies'] = True
                 info_cookies['_cookie_opts'] = cookie_opts
