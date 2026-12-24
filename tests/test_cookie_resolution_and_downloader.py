@@ -695,6 +695,162 @@ class TestOneTwoThreeAVExtraction(unittest.TestCase):
                         ie._real_extract('https://123av.com/en/v/fc2-ppv-5011531')
 
 
+class TestJavGuruExtraction(unittest.TestCase):
+    """Verifies registration and native extraction of JavGuruIE."""
+
+    def test_javguru_extractor_registered_before_generic(self):
+        from yt_dlp.extractor import GenericIE, gen_extractor_classes
+        from core.extractor import JavGuruIE, _apply_ytdlp_patches
+
+        _apply_ytdlp_patches()
+        classes = gen_extractor_classes()
+        self.assertIn(JavGuruIE, classes)
+        self.assertLess(classes.index(JavGuruIE), classes.index(GenericIE))
+        self.assertTrue(JavGuruIE.suitable('https://jav.guru/1089298/soan-042-sample/'))
+        self.assertTrue(JavGuruIE.suitable('https://www.jav.guru/1089298/'))
+        self.assertFalse(JavGuruIE.suitable('https://jav.guru/category/jav/'))
+        self.assertFalse(JavGuruIE.suitable('https://example.com/1089298/'))
+
+    @staticmethod
+    def _build_b64(url: str) -> str:
+        import base64
+        return base64.b64encode(url.encode('utf-8')).decode('ascii')
+
+    @staticmethod
+    def _make_fake_urlh(final_url: str):
+        class _FakeUrlh:
+            url = final_url
+        return _FakeUrlh()
+
+    def test_javguru_extracts_packed_hls_and_metadata(self):
+        from core.extractor import JavGuruIE
+
+        ie = JavGuruIE()
+        poster = 'https://jav.guru/wp-content/uploads/2026/12/soan042pl.jpg'
+        sb_searcho = f'https://jav.guru/searcho/?xd=abc123&bg={poster}'
+        lu_searcho = f'https://jav.guru/searcho/?ed=def456&bg={poster}'
+        sample_html = (
+            '<html><head><title>[SOAN-042] Fallback &#8902; Jav Guru</title></head><body>'
+            '<a data-localize="srv_sb">STREAM SB</a>'
+            '<a data-localize="srv_lu">STREAM LU</a>'
+            f'<script>var srv_sb = {{"iframe_url":"{self._build_b64(sb_searcho)}"}};</script>'
+            f'<script>var srv_lu = {{"iframe_url":"{self._build_b64(lu_searcho)}"}};</script>'
+            '<h1 class="titl">[SOAN-042] My wife&#8217;s sample title</h1>'
+            '<ul>'
+            '<li><strong><span>Release Date: </span></strong>2019-10-07</li>'
+            '<li><strong>Studio:</strong> <a href="https://jav.guru/maker/mountain-and-sky/">Mountain and Sky</a></li>'
+            '</ul>'
+            '<span class="javstats"><i class="fas fa-eye"></i> 19,734 views</span>'
+            '</body></html>'
+        )
+        lu_packed = (
+            "eval(function(p,a,c,k,e,d){e=function(c){return c};"
+            "if(!''.replace(/^/,String)){while(c--){d[c]=k[c]||c}k=[function(e){return d[e]}];"
+            "e=function(){return'\\\\w+'};c=1};while(c--){if(k[c]){p=p.replace(new RegExp('\\\\b'+e(c)+'\\\\b','g'),k[c])}}return p}"
+            "('0.1({2:[{3:\"4://5.6/7.8\"}],9:\"a.43\"})',11,11,"
+            "'jwplayer|setup|sources|file|https|cdn|tnmr|master|m3u8|duration|8520'.split('|'),0,{}))"
+        )
+        sb_html = '<html><body><script>var x = {sources:[{file:"https://cdn.sb.example/master.m3u8"}]};</script></body></html>'
+
+        def fake_handle(target_url, video_id, note=None, headers=None, fatal=False):
+            if '?xr=321cba' in target_url:
+                return (sb_html, self._make_fake_urlh('https://javclan.com/e/test1'))
+            if '?er=654fed' in target_url:
+                return (lu_packed, self._make_fake_urlh('https://streamhihi.com/e/test2'))
+            return None
+
+        def fake_m3u8(m3u8_url, video_id, ext, m3u8_id=None, headers=None, fatal=False):
+            return [{
+                'format_id': f'{m3u8_id}-1000',
+                'url': m3u8_url,
+                'ext': ext,
+                'tbr': 1000,
+                'http_headers': dict(headers or {}),
+            }]
+
+        with patch.object(ie, '_download_webpage', return_value=sample_html):
+            with patch.object(ie, '_download_webpage_handle', side_effect=fake_handle) as mock_handle:
+                with patch.object(ie, '_extract_m3u8_formats', side_effect=fake_m3u8) as mock_m3u8:
+                    info = ie._real_extract('https://jav.guru/1089298/soan-042-sample/')
+
+        called_targets = [call.args[0] for call in mock_handle.call_args_list]
+        self.assertIn('https://jav.guru/searcho/?xr=321cba', called_targets)
+        self.assertIn('https://jav.guru/searcho/?er=654fed', called_targets)
+        for call in mock_handle.call_args_list:
+            self.assertEqual(call.kwargs['headers']['User-Agent'], ie._STREAM_UA)
+        for call in mock_m3u8.call_args_list:
+            self.assertEqual(call.kwargs['headers']['User-Agent'], ie._STREAM_UA)
+
+        self.assertEqual(info['id'], '1089298')
+        self.assertEqual(info['title'], '[SOAN-042] My wife’s sample title')
+        self.assertEqual(info['upload_date'], '20191007')
+        self.assertEqual(info['uploader'], 'Mountain and Sky')
+        self.assertEqual(info['view_count'], 19734)
+        self.assertEqual(info['duration'], 8520)
+        self.assertEqual(info['thumbnail'], poster)
+        self.assertEqual(len(info['formats']), 2)
+        origins = {fmt['http_headers']['Origin'] for fmt in info['formats']}
+        self.assertEqual(origins, {'https://javclan.com', 'https://streamhihi.com'})
+        for fmt in info['formats']:
+            self.assertEqual(fmt['http_headers']['User-Agent'], ie._STREAM_UA)
+            self.assertTrue(fmt['http_headers']['Referer'].startswith(fmt['http_headers']['Origin'] + '/'))
+
+    def test_javguru_falls_back_when_primary_server_fails(self):
+        from core.extractor import JavGuruIE
+
+        ie = JavGuruIE()
+        sb_searcho = 'https://jav.guru/searcho/?xd=abc123'
+        lu_searcho = 'https://jav.guru/searcho/?ed=def456'
+        sample_html = (
+            '<a data-localize="srv_sb">STREAM SB</a>'
+            '<a data-localize="srv_lu">STREAM LU</a>'
+            f'<script>var srv_sb = {{"iframe_url":"{self._build_b64(sb_searcho)}"}};</script>'
+            f'<script>var srv_lu = {{"iframe_url":"{self._build_b64(lu_searcho)}"}};</script>'
+            '<h1 class="titl">TEST-001</h1>'
+        )
+
+        def fake_handle(target_url, video_id, **kwargs):
+            if '?xr=321cba' in target_url:
+                raise RuntimeError('Network error')
+            return (
+                '{"file":"https://cdn.lu.example/master.m3u8"}',
+                self._make_fake_urlh('https://streamhihi.com/e/ok1'),
+            )
+
+        with patch.object(ie, '_download_webpage', return_value=sample_html):
+            with patch.object(ie, '_download_webpage_handle', side_effect=fake_handle):
+                with patch.object(
+                    ie,
+                    '_extract_m3u8_formats',
+                    return_value=[{'format_id': 'stream_lu-720', 'url': 'https://cdn.lu.example/master.m3u8', 'ext': 'mp4'}],
+                ):
+                    info = ie._real_extract('https://jav.guru/1089298/test-001/')
+
+        self.assertEqual(len(info['formats']), 1)
+        self.assertEqual(info['formats'][0]['format_id'], 'stream_lu-720')
+
+    def test_javguru_raises_on_missing_servers(self):
+        from yt_dlp.utils import ExtractorError
+        from core.extractor import JavGuruIE
+
+        ie = JavGuruIE()
+        with patch.object(ie, '_download_webpage', return_value='<html><body>No servers</body></html>'):
+            with self.assertRaises(ExtractorError):
+                ie._real_extract('https://jav.guru/1089298/test-001/')
+
+    def test_javguru_raises_when_all_servers_fail(self):
+        from yt_dlp.utils import ExtractorError
+        from core.extractor import JavGuruIE
+
+        ie = JavGuruIE()
+        sb_searcho = 'https://jav.guru/searcho/?xd=abc123'
+        sample_html = f'<script>var srv_sb = {{"iframe_url":"{self._build_b64(sb_searcho)}"}};</script>'
+        with patch.object(ie, '_download_webpage', return_value=sample_html):
+            with patch.object(ie, '_download_webpage_handle', return_value=None):
+                with self.assertRaises(ExtractorError):
+                    ie._real_extract('https://jav.guru/1089298/test-001/')
+
+
 class TestCookielessFirstStrategy(unittest.TestCase):
     """Verifica que todas las descargas intenten primero sin cookies y usen cookies solo como fallback."""
 

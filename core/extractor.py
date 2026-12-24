@@ -3,16 +3,19 @@ Módulo de extracción de metadatos, visualización de streams y selector intera
 Soporta YouTube, TikTok, Instagram, Twitter/X, Twitch, SoundCloud, Bandcamp, Vimeo, Kick, streams HLS/DASH y web genérica.
 """
 
+import base64
 import html
 import json
 import re
 from typing import Optional, Dict, Any, List, Tuple
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlparse
 import yt_dlp
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import (
     ExtractorError,
+    decode_packed_codes,
     determine_ext,
+    float_or_none,
     int_or_none,
     parse_count,
     parse_duration,
@@ -493,6 +496,281 @@ class OneTwoThreeAVIE(InfoExtractor):
         return self.playlist_result(entries, video_id, title)
 
 
+class JavGuruIE(InfoExtractor):
+    """Native yt-dlp extractor for jav.guru video pages."""
+
+    IE_NAME = 'javguru'
+    IE_DESC = 'Jav Guru'
+    _VALID_URL = r'https?://(?:www\.)?jav\.guru/(?P<id>\d+)(?:/[^/?#]*)?/?(?:[?#].*)?$'
+    _STREAM_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    _PRIMARY_KEYS = ('xd', 'ed', 'od')
+
+    @staticmethod
+    def _parse_iframe_servers(webpage: str) -> List[Dict[str, Any]]:
+        labels = dict(re.findall(r'data-localize=["\']([^"\']+)["\'][^>]*>([^<]+)<', webpage))
+        pairs = re.findall(r'var\s+([A-Za-z0-9_]+)\s*=\s*\{[^}]*"iframe_url"\s*:\s*"([^"]+)"', webpage)
+        if not pairs:
+            pairs = [
+                (f'srv{i}', b64)
+                for i, b64 in enumerate(re.findall(r'"iframe_url"\s*:\s*"([^"]+)"', webpage), 1)
+            ]
+
+        servers: List[Dict[str, Any]] = []
+        seen_targets = set()
+        for var_name, b64 in pairs:
+            padded = b64 + '=' * (-len(b64) % 4)
+            try:
+                decoded = base64.b64decode(padded).decode('utf-8', errors='replace')
+            except Exception:
+                continue
+
+            decoded_url = html.unescape(decoded.strip())
+            parsed = urlparse(decoded_url)
+            if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+                continue
+
+            qs = parse_qs(parsed.query)
+            poster = qs.get('bg', [None])[0]
+            param_key = next((k for k in qs if len(k) == 2 and k.endswith('d') and qs[k]), None)
+            if param_key and 'searcho' in parsed.path.lower():
+                token = qs[param_key][0]
+                target_url = f'{parsed.scheme}://{parsed.netloc}{parsed.path}?{param_key[0]}r={token[::-1]}'
+            else:
+                target_url = decoded_url
+
+            if target_url in seen_targets:
+                continue
+            seen_targets.add(target_url)
+
+            label = html.unescape(labels.get(var_name, var_name)).strip()
+            servers.append({
+                'key': param_key or '',
+                'label': label,
+                'searcho_url': decoded_url,
+                'target_url': target_url,
+                'poster': poster,
+            })
+
+        primary = [
+            srv
+            for pkey in JavGuruIE._PRIMARY_KEYS
+            for srv in servers
+            if srv['key'] == pkey
+        ]
+        secondary = [srv for srv in servers if srv['key'] not in JavGuruIE._PRIMARY_KEYS]
+        return primary + secondary
+
+    @staticmethod
+    def _extract_m3u8_from_embed_html(
+        embed_html: str,
+        final_url: str,
+    ) -> Tuple[List[str], Optional[float]]:
+        try:
+            unpacked = decode_packed_codes(embed_html)
+        except Exception:
+            unpacked = embed_html
+
+        m3u8_urls: List[str] = []
+        seen = set()
+        for raw_url in re.findall(r'["\']([^"\']*\.m3u8[^"\']*)["\']', unpacked):
+            resolved = urljoin(final_url, raw_url.strip())
+            parsed = urlparse(resolved)
+            if parsed.scheme not in ('http', 'https'):
+                continue
+            lower = resolved.lower()
+            if 'iframes.m3u8' in lower or 'test-videos.co.uk' in lower:
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            m3u8_urls.append(resolved)
+
+        dur_match = re.search(r'duration\s*:\s*["\']?(\d+(?:\.\d+)?)["\']?', unpacked)
+        duration = float_or_none(dur_match.group(1)) if dur_match else None
+        return (m3u8_urls, duration)
+
+    def _extract_server_formats(
+        self,
+        server: Dict[str, Any],
+        video_id: str,
+    ) -> Tuple[List[Dict[str, Any]], Optional[float]]:
+        tag = re.sub(r'[^a-z0-9]+', '_', server['label'].lower()).strip('_') or server['key'] or 'srv'
+        handle = self._download_webpage_handle(
+            server['target_url'],
+            video_id,
+            note=f'Resolviendo servidor {server["label"]} de Jav Guru',
+            headers={
+                'Referer': server['searcho_url'],
+                'User-Agent': self._STREAM_UA,
+            },
+            fatal=False,
+        )
+        if not handle:
+            return ([], None)
+
+        embed_html, urlh = handle
+        final_url = str(getattr(urlh, 'url', None) or server['target_url'])
+        m3u8_urls, duration = self._extract_m3u8_from_embed_html(embed_html, final_url)
+        if not m3u8_urls:
+            return ([], duration)
+
+        parsed = urlparse(final_url)
+        embed_origin = f'{parsed.scheme}://{parsed.netloc}'
+        stream_headers = {
+            'Origin': embed_origin,
+            'Referer': f'{embed_origin}/',
+            'User-Agent': self._STREAM_UA,
+        }
+
+        for m3u8_url in m3u8_urls:
+            fmts = self._extract_m3u8_formats(
+                m3u8_url,
+                video_id,
+                'mp4',
+                m3u8_id=tag,
+                headers=stream_headers,
+                fatal=False,
+            )
+            if fmts:
+                for fmt in fmts:
+                    fmt.setdefault('http_headers', {}).update(stream_headers)
+                return (fmts, duration)
+
+        return ([], duration)
+
+    def _real_extract(self, url: str) -> Dict[str, Any]:
+        video_id = self._match_id(url)
+        webpage = self._download_webpage(
+            url,
+            video_id,
+            note='Downloading Jav Guru webpage',
+            headers={'User-Agent': self._STREAM_UA},
+            fatal=False,
+        )
+        if not webpage:
+            webpage = self._download_webpage(
+                url,
+                video_id,
+                note='Downloading Jav Guru webpage',
+                impersonate='chrome',
+            )
+
+        servers = self._parse_iframe_servers(webpage)
+        if not servers:
+            raise ExtractorError(
+                'No se encontraron servidores de video en Jav Guru.',
+                expected=True,
+            )
+
+        primary_servers = [s for s in servers if s['key'] in self._PRIMARY_KEYS]
+        fallback_servers = [s for s in servers if s['key'] not in self._PRIMARY_KEYS]
+
+        formats: List[Dict[str, Any]] = []
+        duration: Optional[float] = None
+        for server in primary_servers:
+            try:
+                srv_formats, srv_dur = self._extract_server_formats(server, video_id)
+            except Exception:
+                continue
+            if srv_formats:
+                formats.extend(srv_formats)
+            if duration is None and srv_dur is not None:
+                duration = srv_dur
+
+        if not formats:
+            for server in fallback_servers:
+                try:
+                    srv_formats, srv_dur = self._extract_server_formats(server, video_id)
+                except Exception:
+                    continue
+                if duration is None and srv_dur is not None:
+                    duration = srv_dur
+                if srv_formats:
+                    formats.extend(srv_formats)
+                    break
+
+        if not formats:
+            raise ExtractorError(
+                'Jav Guru no devolvió fuentes reproducibles para este video.',
+                expected=True,
+            )
+
+        title = None
+        h1_match = re.search(
+            r'<h1[^>]*class=["\'][^"\']*titl[^"\']*["\'][^>]*>(.*?)</h1>',
+            webpage,
+            re.S | re.I,
+        )
+        if h1_match:
+            raw_h1 = re.sub(r'<[^>]+>', '', h1_match.group(1))
+            title = html.unescape(raw_h1).strip() or None
+
+        if not title:
+            title_tag_match = re.search(r'<title>([^<]+)</title>', webpage, re.I)
+            if title_tag_match:
+                cleaned_title = html.unescape(title_tag_match.group(1)).strip()
+                cleaned_title = re.sub(r'\s*(?:⋆|&#8902;|\|)\s*Jav\s*Guru.*$', '', cleaned_title, flags=re.I).strip()
+                title = cleaned_title or None
+
+        if not title:
+            title = f'Jav Guru {video_id}'
+
+        thumbnail = next((s['poster'] for s in servers if s.get('poster')), None)
+        if not thumbnail:
+            og_img_match = re.search(
+                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                webpage,
+                re.I,
+            )
+            if og_img_match:
+                thumbnail = html.unescape(og_img_match.group(1)).strip() or None
+
+        upload_date = None
+        release_match = re.search(
+            r'Release Date:\s*(?:</span>\s*)?</strong>\s*(\d{4}-\d{2}-\d{2})',
+            webpage,
+            re.I,
+        )
+        if release_match:
+            upload_date = release_match.group(1).replace('-', '')
+
+        uploader = None
+        for label in ('Studio', 'Label', 'Director'):
+            m_up = re.search(
+                rf'{label}:\s*(?:</span>\s*)?</strong>\s*<a[^>]*>([^<]+)</a>',
+                webpage,
+                re.I,
+            )
+            if m_up:
+                uploader = html.unescape(m_up.group(1)).strip() or None
+                if uploader:
+                    break
+
+        view_count = None
+        views_match = re.search(
+            r'class=["\'][^"\']*javstats[^"\']*["\'][^>]*>.*?([\d.,]+\s*[KMBkmb]?)\s*views',
+            webpage,
+            re.S | re.I,
+        )
+        if views_match:
+            view_count = parse_count(views_match.group(1))
+
+        duration_int = int(round(duration)) if duration else None
+        return {
+            'id': video_id,
+            'title': title,
+            'thumbnail': thumbnail,
+            'duration': duration_int,
+            'upload_date': upload_date,
+            'view_count': view_count,
+            'uploader': uploader,
+            'channel': uploader,
+            'age_limit': 18,
+            'formats': formats,
+            'http_headers': dict(formats[0].get('http_headers') or {'User-Agent': self._STREAM_UA}),
+        }
+
+
 def _apply_ytdlp_patches() -> None:
     """
     Aplica parches defensivos de compatibilidad sobre yt-dlp:
@@ -502,7 +780,7 @@ def _apply_ytdlp_patches() -> None:
       suscriptores (sub_only) vía web.kick.com/api/v1/stream/{id}/playback con session_token.
       Se intenta primero el extractor nativo y solo si falla se usa el HTML server-side de Next.js
       ('recording_url') como fallback.
-    - Registra JavtifulIE y OneTwoThreeAVIE antes de GenericIE para soportar javtiful.com y 123av.com/ws de forma nativa.
+    - Registra JavtifulIE, OneTwoThreeAVIE y JavGuruIE antes de GenericIE para soportar javtiful.com, 123av.com/ws y jav.guru de forma nativa.
     """
     from yt_dlp.extractor.common import InfoExtractor
 
@@ -649,6 +927,7 @@ def _apply_ytdlp_patches() -> None:
         custom_extractors = (
             ('JavtifulIE', JavtifulIE),
             ('OneTwoThreeAVIE', OneTwoThreeAVIE),
+            ('JavGuruIE', JavGuruIE),
         )
         if any(name not in extractors_map for name, _ in custom_extractors):
             generic_ie = extractors_map.pop('GenericIE', None)
