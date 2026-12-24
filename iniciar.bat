@@ -423,7 +423,7 @@ echo   9. Actualizar yt-dlp y Dependencias del Proyecto
 echo ========================================================
 echo Actualizando paquetes a sus ultimas versiones compatibles...
 echo.
-call "%~dp0venv\Scripts\python.exe" -m pip install --upgrade pip yt-dlp yt-dlp-ejs rich click requests mutagen
+call "%~dp0venv\Scripts\python.exe" -m pip install --upgrade pip yt-dlp yt-dlp-ejs rich click requests mutagen curl_cffi pycryptodomex
 if errorlevel 1 (
     echo.
     echo [ERROR] Ocurrio un error al actualizar las dependencias.
