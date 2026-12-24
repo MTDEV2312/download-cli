@@ -648,6 +648,7 @@ class UniversalDownloader:
                         ydl_opts['extractor_args'] = ext_args
 
                     try:
+                        progress_manager.start_pending(title)
                         with progress_manager.progress:
                             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                                 ydl.process_ie_result(info, download=True)
@@ -655,6 +656,7 @@ class UniversalDownloader:
                                 if audio_only:
                                     audio_ext = 'm4a' if audio_format.lower() == 'aac' else audio_format.lower()
                                     filename = str(Path(filename).with_suffix(f'.{audio_ext}'))
+                            progress_manager.finish_pending()
                         download_done = True
                         break
                     except Exception as stream_err:
@@ -688,6 +690,7 @@ class UniversalDownloader:
                                             if refreshed_info:
                                                 info = refreshed_info
                                                 video_entry = info['entries'][0] if 'entries' in info and info['entries'] else info
+                                        progress_manager.start_pending(title)
                                         with progress_manager.progress:
                                             with yt_dlp.YoutubeDL(ydl_opts) as ydl_auth_dl:
                                                 ydl_auth_dl.process_ie_result(info, download=True)
@@ -695,6 +698,7 @@ class UniversalDownloader:
                                                 if audio_only:
                                                     audio_ext = 'm4a' if audio_format.lower() == 'aac' else audio_format.lower()
                                                     filename = str(Path(filename).with_suffix(f'.{audio_ext}'))
+                                            progress_manager.finish_pending()
                                         download_done = True
                                         break
                                     except Exception as auth_stream_err:

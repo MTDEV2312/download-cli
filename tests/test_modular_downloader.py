@@ -456,6 +456,53 @@ class TestProgressManagers(unittest.TestCase):
         # Segunda llamada consecutiva sin cambios retorna False
         self.assertFalse(mgr._check_resize())
 
+    def test_start_pending_transitions_to_real_download_hook(self):
+        test_console = Console(file=StringIO(), force_terminal=False)
+        mgr = RichDownloadProgress(console_instance=test_console)
+
+        mgr.start_pending("A very long video title that should be truncated")
+        self.assertIsNotNone(mgr.stream_task_id)
+        self.assertIsNone(mgr.current_filename)
+        task_before = mgr.progress.tasks[0]
+        self.assertIsNone(task_before.total)
+        self.assertIn("Conectando al stream", task_before.fields['filename'])
+
+        pending_task_id = mgr.stream_task_id
+        mgr.hook({
+            'status': 'downloading',
+            'filename': 'video.mp4',
+            'downloaded_bytes': 100,
+            'total_bytes': 1000,
+        })
+        self.assertEqual(mgr.stream_task_id, pending_task_id)
+        self.assertEqual(mgr.current_filename, 'video.mp4')
+        task_after = mgr.progress.tasks[0]
+        self.assertEqual(task_after.total, 1000)
+        self.assertEqual(task_after.completed, 100)
+
+    def test_finish_pending_completes_only_when_no_hook_fired(self):
+        test_console = Console(file=StringIO(), force_terminal=False)
+        mgr = RichDownloadProgress(console_instance=test_console)
+
+        mgr.start_pending("Encrypted stream")
+        mgr.finish_pending()
+        task = mgr.progress.tasks[0]
+        self.assertEqual(task.total, 1)
+        self.assertEqual(task.completed, 1)
+        self.assertIn("Descarga completada", task.fields['filename'])
+
+        # No-op once a real download hook has taken over
+        mgr.hook({
+            'status': 'downloading',
+            'filename': 'stream.mp4',
+            'downloaded_bytes': 50,
+            'total_bytes': 500,
+        })
+        mgr.finish_pending()
+        task_after = mgr.progress.tasks[0]
+        self.assertEqual(task_after.total, 500)
+        self.assertEqual(task_after.completed, 50)
+
 
 class TestCookies(unittest.TestCase):
     def test_get_cookie_opts_empty(self):

@@ -176,6 +176,31 @@ class RichDownloadProgress:
         self.stream_task_id = None
         self.current_filename = None
 
+    def start_pending(self, title: str = "") -> None:
+        """Displays an indeterminate spinner until the first progress hook fires (e.g. during handshake or external ffmpeg download)."""
+        short_title = (title[:25] + "...") if len(title) > 28 else title
+        label = f"⏳ Conectando al stream: {short_title}" if short_title else "⏳ Conectando al stream..."
+        if self.stream_task_id is None:
+            self.stream_task_id = self.progress.add_task(
+                "download",
+                total=None,
+                completed=0,
+                filename=label,
+            )
+            self.current_filename = None
+        elif self.current_filename is None:
+            self.progress.update(self.stream_task_id, filename=label)
+
+    def finish_pending(self) -> None:
+        """Marks an active pending task complete if no progress hook ever fired."""
+        if self.stream_task_id is not None and self.current_filename is None:
+            self.progress.update(
+                self.stream_task_id,
+                total=1,
+                completed=1,
+                filename="[bold green]✓ Descarga completada[/bold green]",
+            )
+
     def _check_resize(self) -> bool:
         """Detecta cambios de dimensiones en la terminal y fuerza un refresco limpio."""
         try:
